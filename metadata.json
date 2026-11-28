@@ -1,0 +1,6 @@
+{
+  "name": "AI Council 4",
+  "description": "AI Council 4 — Free AI Team: ทีม AI 4 ผู้ให้บริการ (Gemini, OpenRouter, Cloudflare Workers AI, SambaNova Optional) วิเคราะห์ ประชุม โต้แย้ง และสรุปคำตอบอัจฉริยะโดยเน้นโควตาฟรี",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

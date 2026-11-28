@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">AI Council 4</string>
+    <string name="app_subtitle">Free AI Team • Multi-Agent Command Center</string>
+    <string name="nav_council">สภา AI</string>
+    <string name="nav_history">ประวัติ</string>
+    <string name="nav_settings">ตั้งค่า</string>
+    <string name="cd_settings_button">เปิดการตั้งค่า API</string>
+    <string name="cd_copy_response">คัดลอกคำตอบ</string>
+    <string name="cd_send_prompt">ส่งคำถามเข้าสภา AI</string>
+    <string name="cd_stop_council">หยุดการประชุม</string>
+    <string name="cd_delete_session">ลบประวัติการประชุม</string>
+    <string name="cd_restart_session">เริ่มการประชุมใหม่ด้วยคำถามนี้</string>
+    <string name="cd_hero_banner">ภาพศูนย์บัญชาการ AI Council 4</string>
+</resources>

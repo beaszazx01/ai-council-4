@@ -1,0 +1,9 @@
+node_modules
+npm-debug.log*
+.env
+.env.*
+!.env.example
+DEPLOY.md
+README.md
+server.test.mjs
+.DS_Store

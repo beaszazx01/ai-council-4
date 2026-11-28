@@ -1,0 +1,19 @@
+{
+  "name": "ai-council-4-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Server-side HTTPS proxy for AI Council 4 keeping all AI API keys strictly in server environment secrets",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test server.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "helmet": "^8.0.0"
+  }
+}
