@@ -3,6 +3,7 @@ package com.example.data.security
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -22,7 +23,10 @@ private val Context.backendConfigDataStore: DataStore<Preferences> by preference
 class BackendConfigStore(private val context: Context) {
 
     companion object {
+        const val DEFAULT_BACKEND_HTTPS_URL = "https://ai-council-4.onrender.com"
+
         private val KEY_BACKEND_HTTPS_URL = stringPreferencesKey("backend_https_url")
+        private val KEY_USER_CLEARED_DEFAULT = booleanPreferencesKey("user_cleared_default_backend")
 
         fun isValidHttpsUrl(rawUrl: String): Boolean {
             val trimmed = rawUrl.trim()
@@ -45,18 +49,24 @@ class BackendConfigStore(private val context: Context) {
         }
     }
 
+    private fun resolveUrl(prefs: Preferences): String {
+        if (prefs[KEY_USER_CLEARED_DEFAULT] == true) return ""
+        return prefs[KEY_BACKEND_HTTPS_URL]?.takeIf { it.isNotBlank() } ?: DEFAULT_BACKEND_HTTPS_URL
+    }
+
     val backendUrlFlow: Flow<String> = context.backendConfigDataStore.data.map { prefs ->
-        prefs[KEY_BACKEND_HTTPS_URL].orEmpty()
+        resolveUrl(prefs)
     }
 
     suspend fun getBackendUrl(): String =
-        context.backendConfigDataStore.data.first()[KEY_BACKEND_HTTPS_URL].orEmpty()
+        resolveUrl(context.backendConfigDataStore.data.first())
 
     suspend fun saveBackendUrl(rawUrl: String): Boolean {
         val normalized = normalizeUrl(rawUrl)
         if (!isValidHttpsUrl(normalized)) return false
         context.backendConfigDataStore.edit { prefs ->
             prefs[KEY_BACKEND_HTTPS_URL] = normalized
+            prefs[KEY_USER_CLEARED_DEFAULT] = false
         }
         return true
     }
@@ -64,6 +74,14 @@ class BackendConfigStore(private val context: Context) {
     suspend fun clearBackendUrl() {
         context.backendConfigDataStore.edit { prefs ->
             prefs.remove(KEY_BACKEND_HTTPS_URL)
+            prefs[KEY_USER_CLEARED_DEFAULT] = true
+        }
+    }
+
+    suspend fun resetToDefaultBackendUrl() {
+        context.backendConfigDataStore.edit { prefs ->
+            prefs.remove(KEY_BACKEND_HTTPS_URL)
+            prefs.remove(KEY_USER_CLEARED_DEFAULT)
         }
     }
 }

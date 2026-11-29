@@ -145,6 +145,15 @@ class CouncilViewModel(application: Application) : AndroidViewModel(application)
         initialValue = MainUiState()
     )
 
+    init {
+        viewModelScope.launch {
+            val currentUrl = backendConfigStore.getBackendUrl()
+            if (BackendConfigStore.isValidHttpsUrl(currentUrl)) {
+                syncBackendProviders(showSnackbar = false)
+            }
+        }
+    }
+
     fun selectTab(tab: AppTab) {
         _activeTab.value = tab
     }
@@ -167,11 +176,11 @@ class CouncilViewModel(application: Application) : AndroidViewModel(application)
                 _snackbarMessage.value = "กรุณาใส่ Backend URL ที่ขึ้นต้นด้วย https:// เท่านั้น"
                 return@launch
             }
-            syncBackendProviders()
+            syncBackendProviders(showSnackbar = true)
         }
     }
 
-    fun syncBackendProviders() {
+    fun syncBackendProviders(showSnackbar: Boolean = true) {
         viewModelScope.launch {
             _isSyncingBackend.value = true
             val result = apiClient.fetchServerProviderStatus()
@@ -184,7 +193,9 @@ class CouncilViewModel(application: Application) : AndroidViewModel(application)
             }
             _connectionTests.value = emptyMap()
             _isSyncingBackend.value = false
-            _snackbarMessage.value = result.messageTh
+            if (showSnackbar) {
+                _snackbarMessage.value = result.messageTh
+            }
         }
     }
 

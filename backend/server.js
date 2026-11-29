@@ -10,8 +10,11 @@ const ALLOWED_MODELS = {
     "deepseek/deepseek-r1-0528:free",
     "mistralai/mistral-small-3.1-24b-instruct:free"
   ]),
+  // Verified Google AI Studio Free Tier models (from ai.google.dev docs/models & pricing)
   gemini: new Set([
-    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+    "gemini-3-flash-preview",
     "gemini-2.5-flash-lite"
   ]),
   cloudflare: new Set([
@@ -27,16 +30,49 @@ const ALLOWED_MODELS = {
   ])
 };
 
+const DEFAULT_GEMINI_TEST_MODEL = "gemini-3.5-flash-lite";
 const OPENROUTER_FREE_SLUG_REGEX = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+:free$/;
+const SAFE_MODEL_SLUG_REGEX = /^[a-zA-Z0-9._-]+$/;
+const SAFE_ACCOUNT_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/;
+
+/**
+ * Normalizes an environment secret without ever logging or returning it:
+ * - trims whitespace & zero-width spaces
+ * - strips accidental wrapping quotes ("..." or '...')
+ * - optionally strips a leading "Bearer " prefix if mistakenly pasted into the env var
+ */
+export function normalizeSecret(raw, { stripBearer = false } = {}) {
+  const stripQuotes = (s) => {
+    if (
+      (s.startsWith("\"") && s.endsWith("\"")) ||
+      (s.startsWith("'") && s.endsWith("'"))
+    ) {
+      return s.slice(1, -1).trim();
+    }
+    return s;
+  };
+  let value = stripQuotes(
+    String(raw || "")
+      .replace(/[\u200B-\u200D\uFEFF\r\n]/g, "")
+      .trim()
+  );
+  if (stripBearer && /^Bearer\s+/i.test(value)) {
+    value = stripQuotes(value.replace(/^Bearer\s+/i, "").trim());
+  }
+  return value;
+}
 
 export function getServerProviderAvailability(env = process.env) {
-  const openrouter = Boolean(env.OPENROUTER_API_KEY?.trim());
-  const gemini = Boolean(env.GEMINI_API_KEY?.trim());
-  const cloudflare = Boolean(
-    env.CLOUDFLARE_API_TOKEN?.trim() &&
-    env.CLOUDFLARE_ACCOUNT_ID?.trim()
-  );
-  const sambanova = Boolean(env.SAMBANOVA_API_KEY?.trim());
+  const openrouterKey = normalizeSecret(env.OPENROUTER_API_KEY, { stripBearer: true });
+  const geminiKey = normalizeSecret(env.GEMINI_API_KEY);
+  const cfToken = normalizeSecret(env.CLOUDFLARE_API_TOKEN, { stripBearer: true });
+  const cfAccountId = normalizeSecret(env.CLOUDFLARE_ACCOUNT_ID);
+  const sambanovaKey = normalizeSecret(env.SAMBANOVA_API_KEY, { stripBearer: true });
+
+  const openrouter = Boolean(openrouterKey);
+  const gemini = Boolean(geminiKey);
+  const cloudflare = Boolean(cfToken && SAFE_ACCOUNT_ID_REGEX.test(cfAccountId));
+  const sambanova = Boolean(sambanovaKey);
 
   // Never return keys—only boolean readiness flags
   return { openrouter, gemini, cloudflare, sambanova };
@@ -55,13 +91,54 @@ export function isAllowedFreeModel(provider, modelId) {
 }
 
 export function sanitizeErrorMessage(raw) {
-  return String(raw || "Unknown upstream error")
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  return text
     .replace(/sk-or-v1-[a-zA-Z0-9_-]+/gi, "[REDACTED]")
     .replace(/sk-[a-zA-Z0-9_-]+/gi, "[REDACTED]")
     .replace(/AIza[a-zA-Z0-9_-]+/g, "[REDACTED]")
     .replace(/Bearer\s+[a-zA-Z0-9._-]+/gi, "Bearer [REDACTED]")
     .replace(/(api[_-]?key|token|secret)\s*[:=]\s*[^\s,;]+/gi, "$1=[REDACTED]")
     .slice(0, 220);
+}
+
+export function extractUpstreamErrorDetail(data) {
+  const cfError = Array.isArray(data?.errors) ? data.errors[0] : null;
+  const cfDetail = cfError
+    ? [cfError.message, cfError.code ? `(code ${cfError.code})` : ""].filter(Boolean).join(" ")
+    : "";
+  const raw =
+    data?.error?.message ||
+    cfDetail ||
+    data?.message ||
+    data?.detail ||
+    "";
+  return sanitizeErrorMessage(raw);
+}
+
+function classifyAuthOrPermission(provider, status, errDetail) {
+  const lower = String(errDetail || "").toLowerCase();
+  if (provider === "cloudflare") {
+    if (status === 403 || lower.includes("permission") || lower.includes("9109")) {
+      return "PERMISSION";
+    }
+    return "AUTHENTICATION_OR_PERMISSION";
+  }
+  return status === 403 ? "PERMISSION" : "AUTHENTICATION";
+}
+
+function buildAuthFailureMessage(provider, errDetail) {
+  const detailSuffix = errDetail ? ` [${errDetail}]` : "";
+  if (provider === "openrouter") {
+    return `OpenRouter ปฏิเสธสิทธิ์ (HTTP 401)${detailSuffix}: OPENROUTER_API_KEY บน Render อาจหมดอายุ ถูกลบ ใช้ Key ผิดประเภท หรือมีช่องว่าง/คำว่า Bearer ปนอยู่`;
+  }
+  if (provider === "cloudflare") {
+    return `Cloudflare ปฏิเสธสิทธิ์ (HTTP 401/403)${detailSuffix}: ตรวจสอบ CLOUDFLARE_API_TOKEN (ต้องมีสิทธิ์ Account > Workers AI > Read) และ CLOUDFLARE_ACCOUNT_ID บน Render`;
+  }
+  if (provider === "gemini") {
+    return `Gemini ปฏิเสธสิทธิ์ (HTTP 401/403)${detailSuffix}: ตรวจสอบ GEMINI_API_KEY และสิทธิ์ Generative Language API บน Google AI Studio`;
+  }
+  return `${provider} ปฏิเสธสิทธิ์ (HTTP 401)${detailSuffix}`;
 }
 
 export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = {}) {
@@ -141,36 +218,52 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
 
   app.post("/v1/ai/test", rateLimitMiddleware, async (req, res) => {
     const provider = String(req.body?.provider || "").toLowerCase();
+    const requestedModel = String(req.body?.model || "").trim();
     const availability = getServerProviderAvailability(env);
     if (!availability[provider]) {
       return res.status(400).json({
         ok: false,
         quotaStatus: "UNAVAILABLE",
-        message: `ไม่พบ Secret Key บนเซิร์ฟเวอร์สำหรับ ${provider}`
+        message: `ไม่พบ Secret Key หรือรูปแบบค่าไม่ถูกต้องบนเซิร์ฟเวอร์สำหรับ ${provider}`
       });
     }
 
     try {
       let upstream;
       if (provider === "openrouter") {
+        const key = normalizeSecret(env.OPENROUTER_API_KEY, { stripBearer: true });
+        if (!key.startsWith("sk-or-")) {
+          return res.status(401).json({
+            ok: false,
+            quotaStatus: "UNAVAILABLE",
+            message: "OPENROUTER_API_KEY รูปแบบไม่ถูกต้อง (ต้องขึ้นต้นด้วย sk-or- และห้ามใช้ Key ของผู้ให้บริการอื่น)"
+          });
+        }
         upstream = await fetchImpl("https://openrouter.ai/api/v1/auth/key", {
-          headers: { Authorization: `Bearer ${env.OPENROUTER_API_KEY.trim()}` },
+          headers: { Authorization: `Bearer ${key}` },
           signal: AbortSignal.timeout(15_000)
         });
       } else if (provider === "gemini") {
-        upstream = await fetchImpl("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", {
-          headers: { "x-goog-api-key": env.GEMINI_API_KEY.trim() },
+        const key = normalizeSecret(env.GEMINI_API_KEY);
+        const testModel = isAllowedFreeModel("gemini", requestedModel)
+          ? requestedModel
+          : DEFAULT_GEMINI_TEST_MODEL;
+        const safeModel = SAFE_MODEL_SLUG_REGEX.test(testModel) ? testModel : DEFAULT_GEMINI_TEST_MODEL;
+        upstream = await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${safeModel}`, {
+          headers: { "x-goog-api-key": key },
           signal: AbortSignal.timeout(15_000)
         });
       } else if (provider === "cloudflare") {
-        const accountId = env.CLOUDFLARE_ACCOUNT_ID.trim();
+        const accountId = normalizeSecret(env.CLOUDFLARE_ACCOUNT_ID);
+        const cfToken = normalizeSecret(env.CLOUDFLARE_API_TOKEN, { stripBearer: true });
         upstream = await fetchImpl(`https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/models/search?per_page=1`, {
-          headers: { Authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN.trim()}` },
+          headers: { Authorization: `Bearer ${cfToken}` },
           signal: AbortSignal.timeout(15_000)
         });
       } else if (provider === "sambanova") {
+        const key = normalizeSecret(env.SAMBANOVA_API_KEY, { stripBearer: true });
         upstream = await fetchImpl("https://api.sambanova.ai/v1/models", {
-          headers: { Authorization: `Bearer ${env.SAMBANOVA_API_KEY.trim()}` },
+          headers: { Authorization: `Bearer ${key}` },
           signal: AbortSignal.timeout(15_000)
         });
       } else {
@@ -182,6 +275,26 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
           ok: true,
           quotaStatus: "FREE",
           message: `เชื่อมต่อ ${provider} ผ่าน Backend สำเร็จ (Free Tier)`
+        });
+      }
+
+      const data = await upstream.json().catch(() => ({}));
+      const errDetail = extractUpstreamErrorDetail(data);
+
+      if (upstream.status === 401 || upstream.status === 403) {
+        return res.status(upstream.status).json({
+          ok: false,
+          quotaStatus: "UNAVAILABLE",
+          errorCategory: classifyAuthOrPermission(provider, upstream.status, errDetail),
+          message: buildAuthFailureMessage(provider, errDetail)
+        });
+      }
+      if (upstream.status === 404) {
+        return res.status(404).json({
+          ok: false,
+          quotaStatus: "UNAVAILABLE",
+          errorCategory: "MODEL",
+          message: `${provider} ไม่พบโมเดลฟรีที่เลือก (HTTP 404)${errDetail ? `: ${errDetail}` : ""}`
         });
       }
       if (upstream.status === 429) {
@@ -201,13 +314,14 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
       return res.status(upstream.status).json({
         ok: false,
         quotaStatus: "UNAVAILABLE",
-        message: `เชื่อมต่อ ${provider} ไม่สำเร็จ (HTTP ${upstream.status})`
+        message: `เชื่อมต่อ ${provider} ไม่สำเร็จ (HTTP ${upstream.status})${errDetail ? `: ${errDetail}` : ""}`
       });
     } catch (err) {
+      const errMsg = sanitizeErrorMessage(err?.message) || "Network timeout";
       return res.status(504).json({
         ok: false,
         quotaStatus: "UNAVAILABLE",
-        message: `Backend เชื่อมต่อ ${provider} ล้มเหลว: ${sanitizeErrorMessage(err?.message)}`
+        message: `Backend เชื่อมต่อ ${provider} ล้มเหลว: ${errMsg}`
       });
     }
   });
@@ -236,7 +350,7 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
       });
     }
 
-    // Strict Free-Tier enforcement on server
+    // Strict Free-Tier enforcement on server (never falls back to paid models)
     if (!isAllowedFreeModel(provider, model)) {
       return res.status(403).json({
         ok: false,
@@ -255,10 +369,19 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
     try {
       let upstream;
       if (provider === "openrouter") {
+        const key = normalizeSecret(env.OPENROUTER_API_KEY, { stripBearer: true });
+        if (!key.startsWith("sk-or-")) {
+          return res.status(401).json({
+            ok: false,
+            quotaStatus: "UNAVAILABLE",
+            latencyMs: Date.now() - startedAt,
+            message: "OPENROUTER_API_KEY รูปแบบไม่ถูกต้อง (ต้องขึ้นต้นด้วย sk-or-)"
+          });
+        }
         upstream = await fetchImpl("https://openrouter.ai/api/v1/chat/completions", {
           method: "POST",
           headers: {
-            Authorization: `Bearer ${env.OPENROUTER_API_KEY.trim()}`,
+            Authorization: `Bearer ${key}`,
             "Content-Type": "application/json",
             "HTTP-Referer": "https://aicouncil4.local",
             "X-Title": "AI Council 4"
@@ -272,7 +395,15 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
           signal: AbortSignal.timeout(45_000)
         });
       } else if (provider === "gemini") {
+        const key = normalizeSecret(env.GEMINI_API_KEY);
         const safeModel = model.replace(/^models\//, "");
+        if (!SAFE_MODEL_SLUG_REGEX.test(safeModel)) {
+          return res.status(400).json({
+            ok: false,
+            quotaStatus: "UNAVAILABLE",
+            message: "ชื่อโมเดล Gemini ไม่ถูกต้อง"
+          });
+        }
         const geminiBody = {
           contents: [{ role: "user", parts: [{ text: userPrompt }] }],
           generationConfig: { temperature: 0.6, maxOutputTokens: maxTokens }
@@ -283,18 +414,19 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
         upstream = await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${safeModel}:generateContent`, {
           method: "POST",
           headers: {
-            "x-goog-api-key": env.GEMINI_API_KEY.trim(),
+            "x-goog-api-key": key,
             "Content-Type": "application/json"
           },
           body: JSON.stringify(geminiBody),
           signal: AbortSignal.timeout(45_000)
         });
       } else if (provider === "cloudflare") {
-        const accountId = env.CLOUDFLARE_ACCOUNT_ID.trim();
+        const accountId = normalizeSecret(env.CLOUDFLARE_ACCOUNT_ID);
+        const cfToken = normalizeSecret(env.CLOUDFLARE_API_TOKEN, { stripBearer: true });
         upstream = await fetchImpl(`https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`, {
           method: "POST",
           headers: {
-            Authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN.trim()}`,
+            Authorization: `Bearer ${cfToken}`,
             "Content-Type": "application/json"
           },
           body: JSON.stringify({
@@ -306,10 +438,11 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
           signal: AbortSignal.timeout(45_000)
         });
       } else {
+        const key = normalizeSecret(env.SAMBANOVA_API_KEY, { stripBearer: true });
         upstream = await fetchImpl("https://api.sambanova.ai/v1/chat/completions", {
           method: "POST",
           headers: {
-            Authorization: `Bearer ${env.SAMBANOVA_API_KEY.trim()}`,
+            Authorization: `Bearer ${key}`,
             "Content-Type": "application/json"
           },
           body: JSON.stringify({
@@ -326,7 +459,25 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
       const latencyMs = Date.now() - startedAt;
 
       if (!upstream.ok) {
-        const errDetail = sanitizeErrorMessage(data?.error?.message || data?.message || "");
+        const errDetail = extractUpstreamErrorDetail(data);
+        if (upstream.status === 401 || upstream.status === 403) {
+          return res.status(upstream.status).json({
+            ok: false,
+            quotaStatus: "UNAVAILABLE",
+            errorCategory: classifyAuthOrPermission(provider, upstream.status, errDetail),
+            latencyMs,
+            message: buildAuthFailureMessage(provider, errDetail)
+          });
+        }
+        if (upstream.status === 404) {
+          return res.status(404).json({
+            ok: false,
+            quotaStatus: "UNAVAILABLE",
+            errorCategory: "MODEL",
+            latencyMs,
+            message: `${provider} ไม่พบโมเดลฟรี "${model}" (HTTP 404)${errDetail ? `: ${errDetail}` : ""}`
+          });
+        }
         if (upstream.status === 429) {
           return res.status(429).json({
             ok: false,
@@ -373,10 +524,11 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
         latencyMs
       });
     } catch (err) {
+      const errMsg = sanitizeErrorMessage(err?.message) || "Network timeout";
       return res.status(504).json({
         ok: false,
         latencyMs: Date.now() - startedAt,
-        message: `Backend Timeout/Error: ${sanitizeErrorMessage(err?.message)}`
+        message: `Backend Timeout/Error: ${errMsg}`
       });
     }
   });

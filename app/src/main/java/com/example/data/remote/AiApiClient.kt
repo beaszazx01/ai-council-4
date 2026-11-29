@@ -36,6 +36,7 @@ data class ConnectionTestResult(
 
 data class BackendSyncResult(
     val success: Boolean,
+    val healthOk: Boolean = false,
     val availability: Map<AiProvider, Boolean>,
     val messageTh: String
 )
@@ -45,14 +46,17 @@ data class BackendSyncResult(
  * Contains ZERO provider API keys and ZERO direct third-party AI endpoints.
  */
 class AiApiClient(
-    private val backendConfigStore: BackendConfigStore
+    private val backendConfigStore: BackendConfigStore,
+    private val okHttpClient: OkHttpClient = defaultOkHttpClient()
 ) {
-    private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(75, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(85, TimeUnit.SECONDS)
-        .build()
+    companion object {
+        fun defaultOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(75, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(85, TimeUnit.SECONDS)
+            .build()
+    }
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
@@ -61,12 +65,43 @@ class AiApiClient(
         if (!BackendConfigStore.isValidHttpsUrl(backendUrl)) {
             return@withContext BackendSyncResult(
                 success = false,
+                healthOk = false,
                 availability = emptyMap(),
                 messageTh = "กรุณาระบุ URL ของ Backend ที่ขึ้นต้นด้วย https:// ก่อนเชื่อมต่อ"
             )
         }
 
         try {
+            // Step 1: Verify GET /health first
+            val healthRequest = Request.Builder()
+                .url("$backendUrl/health")
+                .get()
+                .build()
+
+            val healthPassed = okHttpClient.newCall(healthRequest).execute().use { healthRes ->
+                if (!healthRes.isSuccessful) {
+                    return@withContext BackendSyncResult(
+                        success = false,
+                        healthOk = false,
+                        availability = emptyMap(),
+                        messageTh = "Health Check (/health) ไม่ผ่าน HTTP ${healthRes.code}"
+                    )
+                }
+                val healthBody = healthRes.body?.string().orEmpty()
+                val healthJson = runCatching { JSONObject(healthBody) }.getOrNull()
+                healthJson?.optBoolean("ok", false) == true
+            }
+
+            if (!healthPassed) {
+                return@withContext BackendSyncResult(
+                    success = false,
+                    healthOk = false,
+                    availability = emptyMap(),
+                    messageTh = "Health Check (/health) ไม่ตอบกลับสถานะ ok=true"
+                )
+            }
+
+            // Step 2: Fetch provider secret availability (boolean only, never keys)
             val request = Request.Builder()
                 .url("$backendUrl/v1/providers/status")
                 .get()
@@ -77,8 +112,9 @@ class AiApiClient(
                 if (!response.isSuccessful) {
                     return@withContext BackendSyncResult(
                         success = false,
+                        healthOk = true,
                         availability = emptyMap(),
-                        messageTh = "Backend ตอบกลับ HTTP ${response.code}"
+                        messageTh = "Backend /v1/providers/status ตอบกลับ HTTP ${response.code}"
                     )
                 }
                 val root = JSONObject(body)
@@ -89,25 +125,29 @@ class AiApiClient(
                 val readyCount = availability.values.count { it }
                 BackendSyncResult(
                     success = true,
+                    healthOk = true,
                     availability = availability,
-                    messageTh = "เชื่อมต่อ HTTPS Backend สำเร็จ (พร้อมใช้ $readyCount/4 Provider)"
+                    messageTh = "Connected (/health OK) • พร้อมใช้ $readyCount/4 Provider"
                 )
             }
         } catch (e: SocketTimeoutException) {
             BackendSyncResult(
                 success = false,
+                healthOk = false,
                 availability = emptyMap(),
                 messageTh = "หมดเวลาเชื่อมต่อ HTTPS Backend (Timeout)"
             )
         } catch (e: IOException) {
             BackendSyncResult(
                 success = false,
+                healthOk = false,
                 availability = emptyMap(),
                 messageTh = "ไม่สามารถเชื่อมต่อ HTTPS Backend ได้ (${e.localizedMessage ?: "Network error"})"
             )
         } catch (e: Exception) {
             BackendSyncResult(
                 success = false,
+                healthOk = false,
                 availability = emptyMap(),
                 messageTh = "ข้อมูลสถานะจาก Backend ไม่ถูกต้อง"
             )

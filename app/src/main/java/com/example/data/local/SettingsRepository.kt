@@ -65,7 +65,15 @@ class SettingsRepository(
         hasBackend: Boolean
     ): ProviderUiConfig {
         val defaultModel = ProviderCatalog.defaultModelFor(provider)
-        val selectedModel = prefs[keyModel(provider)] ?: defaultModel.id
+        val rawSavedModel = prefs[keyModel(provider)]
+        val selectedModel = if (
+            provider == AiProvider.GEMINI &&
+            (rawSavedModel == "gemini-2.5-flash" || rawSavedModel == "gemini-3.8-flash")
+        ) {
+            defaultModel.id
+        } else {
+            rawSavedModel ?: defaultModel.id
+        }
         val isVerifiedFree = ProviderCatalog.isModelVerifiedFree(provider, selectedModel)
         val confirmedFree = prefs[keyConfirmedFree(provider)] ?: false
         val isConfiguredOnServer = hasBackend && (prefs[keyServerConfigured(provider)] ?: false)

@@ -24,7 +24,7 @@ class CouncilOrchestrator(
 ) {
     companion object {
         private const val CONTEXT_CHAR_LIMIT_PER_MEMBER = 1100
-        private const val PHASE_TIMEOUT_MS = 55_000L
+        private const val PHASE_TIMEOUT_MS = 90_000L
     }
 
     suspend fun runCouncil(
@@ -45,7 +45,7 @@ class CouncilOrchestrator(
                 !cfg.enabled -> "ปิดใช้งานอยู่"
                 cfg.quotaStatus == QuotaStatus.LIMIT_REACHED -> "โควตาฟรีเต็มแล้ว"
                 cfg.quotaStatus == QuotaStatus.PAID_BLOCKED -> "ปิดอัตโนมัติ (โมเดลไม่ยืนยันว่าฟรี)"
-                else -> "ยังไม่มี API Key หรือไม่พร้อมใช้งาน"
+                else -> "ยังไม่ตั้งค่า Secret บน Backend หรือไม่พร้อมใช้งาน"
             }
             notices += "${cfg.provider.shortName}: ไม่ได้เข้าร่วม ($reason)"
         }
@@ -55,7 +55,7 @@ class CouncilOrchestrator(
             return CouncilMeetingResult(
                 prompt = userQuestion,
                 roundCount = clampedRounds,
-                notices = listOf("ไม่มี AI ที่พร้อมใช้งาน กรุณาตั้งค่า API Key และเลือกโมเดลฟรีในหน้าตั้งค่า") + notices
+                notices = listOf("ไม่มี AI ที่พร้อมใช้งาน กรุณาตรวจสอบ HTTPS Backend และเลือกโมเดลฟรี (:free) ในหน้าตั้งค่า") + notices
             )
         }
 

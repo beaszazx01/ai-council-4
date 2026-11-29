@@ -294,8 +294,8 @@ private fun BackendSecurityLimitationCard(hasBackend: Boolean) {
             }
             Text(
                 text = "• แอปนี้ถอด OPENROUTER_API_KEY และ Key อื่นทั้งหมดออกจาก Android APK และ Client code แล้ว\n" +
-                    "• การเรียก AI ทั้งหมดถูกย้ายไปที่ Server-side Backend Proxy (โฟลเดอร์ backend/) โดยเก็บ Key ใน Server Environment Secrets เท่านั้น และไม่ส่ง Key กลับมายังแอป\n" +
-                    "• ข้อจำกัดสำคัญ: ในสภาพแวดล้อมนี้ยังไม่มี Backend ที่ Deploy ออนไลน์ให้โดยอัตโนมัติ — คุณต้อง Deploy โฟลเดอร์ backend/ ไปยัง HTTPS Server (เช่น Cloud Run) และตั้งค่า Secret บน Server ก่อน จึงจะเรียก AI จริงได้",
+                    "• การเรียก AI ทั้งหมดส่งผ่าน HTTPS Backend Proxy (ค่าเริ่มต้น: https://ai-council-4.onrender.com) โดยเก็บ Key ใน Server Environment Secrets เท่านั้น และไม่ส่ง Key กลับมายังแอป\n" +
+                    "• เฉพาะ Provider ที่ตั้งค่า Secret บน Server แล้วเท่านั้นที่จะเปิดใช้งานได้ (OpenRouter อนุญาตเฉพาะโมเดล :free)",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary
             )
@@ -343,13 +343,19 @@ private fun BackendProxyCard(
                         color = TextPrimary
                     )
                     Text(
-                        text = if (savedBackendUrl.isNotBlank()) {
-                            "เชื่อมต่อ: $savedBackendUrl"
-                        } else {
-                            "ยังไม่เชื่อมต่อ — บังคับใช้ HTTPS เท่านั้น"
+                        text = when {
+                            isSyncing -> "กำลังตรวจสอบ GET /health..."
+                            savedBackendUrl.isBlank() -> "Disconnected — บังคับใช้ HTTPS เท่านั้น"
+                            syncSuccess == true -> "Connected • $savedBackendUrl"
+                            syncSuccess == false -> "Disconnected • เชื่อมต่อ /health ไม่สำเร็จ"
+                            else -> "รอตรวจสอบ /health • $savedBackendUrl"
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (savedBackendUrl.isNotBlank()) EmeraldAccent else AmberGold
+                        color = when {
+                            syncSuccess == true -> EmeraldAccent
+                            syncSuccess == false -> ErrorCrimson
+                            else -> AmberGold
+                        }
                     )
                 }
             }
@@ -361,7 +367,7 @@ private fun BackendProxyCard(
                     .fillMaxWidth()
                     .testTag("backend_url_input"),
                 label = { Text("Backend HTTPS URL") },
-                placeholder = { Text("https://ai-council-backend.run.app") },
+                placeholder = { Text("https://ai-council-4.onrender.com") },
                 leadingIcon = {
                     Icon(imageVector = Icons.Filled.Https, contentDescription = null, tint = CyanPrimary)
                 },

@@ -95,8 +95,20 @@ object ProviderCatalog {
         ),
         AiProvider.GEMINI to listOf(
             ModelOption(
-                id = "gemini-2.5-flash",
-                label = "gemini-2.5-flash",
+                id = "gemini-3.5-flash-lite",
+                label = "gemini-3.5-flash-lite",
+                isVerifiedFree = true,
+                note = "ฟรีใน Google AI Studio Free Tier (แนะนำ — เร็วและโควตาสูง)"
+            ),
+            ModelOption(
+                id = "gemini-4-hydrogen",
+                label = "gemini-4-hydrogen",
+                isVerifiedFree = true,
+                note = "ฟรีใน Google AI Studio Free Tier (สมดุลและแม่นยำ)"
+            ),
+            ModelOption(
+                id = "gemini-3-flash-preview",
+                label = "gemini-3-flash-preview",
                 isVerifiedFree = true,
                 note = "ฟรีใน Google AI Studio Free Tier"
             ),
@@ -104,7 +116,7 @@ object ProviderCatalog {
                 id = "gemini-2.5-flash-lite",
                 label = "gemini-2.5-flash-lite",
                 isVerifiedFree = true,
-                note = "ฟรีและประหยัดโควตามากที่สุด"
+                note = "Free Tier รุ่นประหยัด (สำหรับโปรเจกต์ที่รองรับ)"
             ),
             ModelOption(
                 id = "gemini-2.5-pro",
