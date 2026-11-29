@@ -66,13 +66,16 @@ class SettingsRepository(
     ): ProviderUiConfig {
         val defaultModel = ProviderCatalog.defaultModelFor(provider)
         val rawSavedModel = prefs[keyModel(provider)]
-        val selectedModel = if (
+        val selectedModel = when {
             provider == AiProvider.GEMINI &&
-            (rawSavedModel == "gemini-2.5-flash" || rawSavedModel == "gemini-3.8-flash")
-        ) {
-            defaultModel.id
-        } else {
-            rawSavedModel ?: defaultModel.id
+                (rawSavedModel == "gemini-2.5-flash" || rawSavedModel == "gemini-3.8-flash") -> {
+                defaultModel.id
+            }
+            provider == AiProvider.OPENROUTER &&
+                rawSavedModel == "meta-llama/llama-3.3-70b-instruct:free" -> {
+                defaultModel.id
+            }
+            else -> rawSavedModel ?: defaultModel.id
         }
         val isVerifiedFree = ProviderCatalog.isModelVerifiedFree(provider, selectedModel)
         val confirmedFree = prefs[keyConfirmedFree(provider)] ?: false
@@ -141,7 +144,16 @@ class SettingsRepository(
                 val ready = availability[provider] == true
                 prefs[keyServerConfigured(provider)] = ready
                 if (ready) {
-                    val modelId = prefs[keyModel(provider)] ?: ProviderCatalog.defaultModelFor(provider).id
+                    val savedModelId = prefs[keyModel(provider)]
+                    val modelId = when {
+                        provider == AiProvider.OPENROUTER &&
+                            savedModelId == "meta-llama/llama-3.3-70b-instruct:free" -> {
+                            val migrated = ProviderCatalog.defaultModelFor(provider).id
+                            prefs[keyModel(provider)] = migrated
+                            migrated
+                        }
+                        else -> savedModelId ?: ProviderCatalog.defaultModelFor(provider).id
+                    }
                     val isVerifiedFree = ProviderCatalog.isModelVerifiedFree(provider, modelId)
                     val confirmed = prefs[keyConfirmedFree(provider)] ?: false
                     if (isVerifiedFree || confirmed) {

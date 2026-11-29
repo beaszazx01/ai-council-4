@@ -2,10 +2,15 @@ import express from "express";
 import helmet from "helmet";
 import { pathToFileURL } from "node:url";
 
+const OPENROUTER_AUTO_FREE_MODEL = "openrouter/free";
+const OPENROUTER_CATALOG_URL = "https://openrouter.ai/api/v1/models";
+const OPENROUTER_CATALOG_TTL_MS = 10 * 60 * 1000;
+const MAX_OPENROUTER_FREE_ATTEMPTS = 3;
+
 // Strictly verified free-tier model allowlists (server-side enforcement)
 const ALLOWED_MODELS = {
   openrouter: new Set([
-    "meta-llama/llama-3.3-70b-instruct:free",
+    OPENROUTER_AUTO_FREE_MODEL,
     "google/gemma-3-27b-it:free",
     "deepseek/deepseek-r1-0528:free",
     "mistralai/mistral-small-3.1-24b-instruct:free"
@@ -78,14 +83,131 @@ export function getServerProviderAvailability(env = process.env) {
   return { openrouter, gemini, cloudflare, sambanova };
 }
 
+export function isOpenRouterFreeSlug(modelId) {
+  const model = String(modelId || "").trim();
+  if (!model || model.includes("..") || /\s/.test(model)) return false;
+  return (
+    model === OPENROUTER_AUTO_FREE_MODEL ||
+    (model.endsWith(":free") && OPENROUTER_FREE_SLUG_REGEX.test(model))
+  );
+}
+
+function isZeroPricingValue(value) {
+  if (value === undefined || value === null) return false;
+  const trimmed = String(value).trim();
+  if (!trimmed) return false;
+  const num = Number(trimmed);
+  return Number.isFinite(num) && num === 0;
+}
+
+function isOptionalZeroPricingValue(value) {
+  if (value === undefined || value === null) return true;
+  const trimmed = String(value).trim();
+  if (!trimmed) return true;
+  const num = Number(trimmed);
+  return Number.isFinite(num) && num === 0;
+}
+
+/**
+ * Verifies an OpenRouter /api/v1/models entry has strict $0 pricing
+ * (input/prompt === 0, output/completion === 0, and request/image === 0 if present)
+ * and a valid free slug ("openrouter/free" or "<org>/<model>:free").
+ */
+export function isOpenRouterModelStrictlyFree(modelEntry) {
+  if (!modelEntry || typeof modelEntry !== "object") return false;
+  const id = String(modelEntry.id || "").trim();
+  if (!isOpenRouterFreeSlug(id)) return false;
+  const pricing = modelEntry.pricing;
+  if (!pricing || typeof pricing !== "object") return false;
+  return (
+    isZeroPricingValue(pricing.prompt) &&
+    isZeroPricingValue(pricing.completion) &&
+    isOptionalZeroPricingValue(pricing.request) &&
+    isOptionalZeroPricingValue(pricing.image)
+  );
+}
+
+export function filterVerifiedOpenRouterFreeModels(payload) {
+  const list = Array.isArray(payload?.data)
+    ? payload.data
+    : Array.isArray(payload)
+      ? payload
+      : [];
+  const seen = new Set();
+  const verified = [];
+  for (const entry of list) {
+    if (!isOpenRouterModelStrictlyFree(entry)) continue;
+    const id = String(entry.id).trim();
+    if (!seen.has(id)) {
+      seen.add(id);
+      verified.push(id);
+    }
+  }
+  return verified;
+}
+
+export function getConfiguredOpenRouterFreeModels(env = process.env) {
+  const rawList = [
+    String(env.OPENROUTER_FREE_MODEL || ""),
+    String(env.OPENROUTER_FREE_MODELS || "")
+  ]
+    .join(",")
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const validPreferred = [];
+  const rejectedNonFree = [];
+  const seen = new Set();
+
+  for (const id of rawList) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (isOpenRouterFreeSlug(id)) {
+      validPreferred.push(id);
+    } else {
+      rejectedNonFree.push(id);
+    }
+  }
+  return { validPreferred, rejectedNonFree };
+}
+
+export function buildOpenRouterCandidateQueue({ requestedModel = "", verifiedIds = [], env = process.env } = {}) {
+  const verifiedSet = new Set(verifiedIds);
+  if (verifiedSet.size === 0) return [];
+
+  const queue = [];
+  const seen = new Set();
+  const pushIfVerified = (id) => {
+    const clean = String(id || "").trim();
+    if (clean && verifiedSet.has(clean) && !seen.has(clean)) {
+      seen.add(clean);
+      queue.push(clean);
+    }
+  };
+
+  // 1. Honor client's requested model ONLY if verified $0 active in live OpenRouter API
+  pushIfVerified(requestedModel);
+  // 2. Operator-configured preferred free model(s) via Render env vars (no code edit needed)
+  const { validPreferred } = getConfiguredOpenRouterFreeModels(env);
+  for (const envId of validPreferred) {
+    pushIfVerified(envId);
+  }
+  // 3. Official zero-cost OpenRouter Free Router
+  pushIfVerified(OPENROUTER_AUTO_FREE_MODEL);
+  // 4. Remaining verified $0 free models from OpenRouter API
+  for (const liveId of verifiedIds) {
+    pushIfVerified(liveId);
+  }
+  return queue;
+}
+
 export function isAllowedFreeModel(provider, modelId) {
   const model = String(modelId || "").trim();
   if (!model || model.includes("..")) return false;
   if (provider === "openrouter") {
-    // Strictly allow only OpenRouter models ending in :free (built-in or valid org/model:free slug)
-    return model.endsWith(":free") && (
-      ALLOWED_MODELS.openrouter.has(model) || OPENROUTER_FREE_SLUG_REGEX.test(model)
-    );
+    // Strictly allow only OpenRouter models ending in :free or the official openrouter/free router
+    return isOpenRouterFreeSlug(model);
   }
   return ALLOWED_MODELS[provider]?.has(model) === true;
 }
@@ -209,10 +331,79 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
     });
   });
 
+  let openRouterCatalogCache = {
+    fetchedAt: 0,
+    ids: []
+  };
+
+  async function getVerifiedOpenRouterFreeCatalog({ forceRefresh = false } = {}) {
+    const now = Date.now();
+    if (
+      !forceRefresh &&
+      openRouterCatalogCache.ids.length > 0 &&
+      now - openRouterCatalogCache.fetchedAt < OPENROUTER_CATALOG_TTL_MS
+    ) {
+      return { ok: true, ids: openRouterCatalogCache.ids };
+    }
+
+    try {
+      const modelsRes = await fetchImpl(OPENROUTER_CATALOG_URL, {
+        method: "GET",
+        signal: AbortSignal.timeout(12_000)
+      });
+      if (!modelsRes.ok) {
+        return { ok: false, ids: [], status: modelsRes.status };
+      }
+      const payload = await modelsRes.json().catch(() => null);
+      const ids = filterVerifiedOpenRouterFreeModels(payload);
+      openRouterCatalogCache = {
+        fetchedAt: Date.now(),
+        ids
+      };
+      return { ok: ids.length > 0, ids };
+    } catch (err) {
+      return {
+        ok: false,
+        ids: [],
+        error: sanitizeErrorMessage(err?.message) || "Failed to fetch OpenRouter models"
+      };
+    }
+  }
+
   app.get("/v1/providers/status", rateLimitMiddleware, (_req, res) => {
     res.json({
       ok: true,
       providers: getServerProviderAvailability(env)
+    });
+  });
+
+  app.get("/v1/openrouter/free-models", rateLimitMiddleware, async (req, res) => {
+    const forceRefresh = req.query?.refresh === "1" || req.query?.refresh === "true";
+    const catalog = await getVerifiedOpenRouterFreeCatalog({ forceRefresh });
+    const { validPreferred, rejectedNonFree } = getConfiguredOpenRouterFreeModels(env);
+    const candidates = buildOpenRouterCandidateQueue({
+      verifiedIds: catalog.ids,
+      env
+    });
+
+    if (!catalog.ok || candidates.length === 0) {
+      return res.status(503).json({
+        ok: false,
+        quotaStatus: "UNAVAILABLE",
+        verifiedFreeModels: [],
+        activeDefaultModel: null,
+        rejectedNonFreeEnvModelsCount: rejectedNonFree.length,
+        message: "ไม่พบโมเดล OpenRouter Free ($0) ที่ใช้งานได้ในขณะนี้"
+      });
+    }
+
+    return res.json({
+      ok: true,
+      quotaStatus: "FREE",
+      activeDefaultModel: candidates[0],
+      configuredPreferredModels: validPreferred,
+      verifiedFreeModelsCount: catalog.ids.length,
+      verifiedFreeModels: catalog.ids
     });
   });
 
@@ -243,6 +434,29 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
           headers: { Authorization: `Bearer ${key}` },
           signal: AbortSignal.timeout(15_000)
         });
+        if (upstream.ok) {
+          const catalog = await getVerifiedOpenRouterFreeCatalog({ forceRefresh: true });
+          const queue = buildOpenRouterCandidateQueue({
+            requestedModel,
+            verifiedIds: catalog.ids,
+            env
+          });
+          if (queue.length === 0) {
+            return res.status(503).json({
+              ok: false,
+              quotaStatus: "UNAVAILABLE",
+              errorCategory: "MODEL",
+              message: "OpenRouter เชื่อมต่อ Key สำเร็จ แต่ไม่พบโมเดล Free ($0) ที่ใช้งานได้ในขณะนี้ (Unavailable)"
+            });
+          }
+          return res.json({
+            ok: true,
+            quotaStatus: "FREE",
+            activeFreeModel: queue[0],
+            verifiedFreeModelsCount: catalog.ids.length,
+            message: `เชื่อมต่อ OpenRouter สำเร็จ (Free Tier $0 • โมเดลพร้อมใช้: ${queue[0]})`
+          });
+        }
       } else if (provider === "gemini") {
         const key = normalizeSecret(env.GEMINI_API_KEY);
         const testModel = isAllowedFreeModel("gemini", requestedModel)
@@ -368,6 +582,7 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
 
     try {
       let upstream;
+      let resolvedOpenRouterModel = model;
       if (provider === "openrouter") {
         const key = normalizeSecret(env.OPENROUTER_API_KEY, { stripBearer: true });
         if (!key.startsWith("sk-or-")) {
@@ -378,21 +593,139 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
             message: "OPENROUTER_API_KEY รูปแบบไม่ถูกต้อง (ต้องขึ้นต้นด้วย sk-or-)"
           });
         }
-        upstream = await fetchImpl("https://openrouter.ai/api/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${key}`,
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://aicouncil4.local",
-            "X-Title": "AI Council 4"
-          },
-          body: JSON.stringify({
-            model,
-            messages: chatMessages,
-            temperature: 0.6,
-            max_tokens: maxTokens
-          }),
-          signal: AbortSignal.timeout(45_000)
+
+        // Verify live $0 OpenRouter models from OpenRouter API instead of guessing static slugs
+        let catalog = await getVerifiedOpenRouterFreeCatalog();
+        let candidates = buildOpenRouterCandidateQueue({
+          requestedModel: model,
+          verifiedIds: catalog.ids,
+          env
+        });
+
+        if (!catalog.ok || candidates.length === 0) {
+          return res.status(503).json({
+            ok: false,
+            quotaStatus: "UNAVAILABLE",
+            errorCategory: "MODEL",
+            latencyMs: Date.now() - startedAt,
+            message: "OpenRouter Unavailable: ไม่พบโมเดล Free (ราคา $0) ที่ใช้งานได้จาก OpenRouter API"
+          });
+        }
+
+        const attemptedModels = new Set();
+        let refreshedAfter404 = false;
+        let lastData = {};
+
+        while (attemptedModels.size < MAX_OPENROUTER_FREE_ATTEMPTS) {
+          const nextModel = candidates.find((id) => !attemptedModels.has(id));
+          if (!nextModel) break;
+
+          // Defense-in-depth: never send any non-free slug upstream
+          if (!isOpenRouterFreeSlug(nextModel)) {
+            attemptedModels.add(nextModel);
+            continue;
+          }
+
+          attemptedModels.add(nextModel);
+          resolvedOpenRouterModel = nextModel;
+
+          upstream = await fetchImpl("https://openrouter.ai/api/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${key}`,
+              "Content-Type": "application/json",
+              "HTTP-Referer": "https://aicouncil4.local",
+              "X-Title": "AI Council 4"
+            },
+            body: JSON.stringify({
+              model: nextModel,
+              messages: chatMessages,
+              temperature: 0.6,
+              max_tokens: maxTokens
+            }),
+            signal: AbortSignal.timeout(45_000)
+          });
+
+          if (upstream.ok) {
+            lastData = await upstream.json().catch(() => ({}));
+            const text = String(lastData?.choices?.[0]?.message?.content || "").trim();
+            if (!text) {
+              return res.status(502).json({
+                ok: false,
+                latencyMs: Date.now() - startedAt,
+                message: "openrouter ตอบกลับเป็นข้อความว่าง"
+              });
+            }
+            return res.json({
+              ok: true,
+              text,
+              model: resolvedOpenRouterModel,
+              requestedModel: model,
+              fallbackUsed: resolvedOpenRouterModel !== model,
+              latencyMs: Date.now() - startedAt
+            });
+          }
+
+          lastData = await upstream.json().catch(() => ({}));
+          if (upstream.status !== 404) {
+            // Do NOT retry on 401/403 (auth), 402 (paid blocked), 429 (rate limit), etc.
+            break;
+          }
+
+          // Model returned 404 (e.g. deprecated/moved to Paid): refresh live $0 catalog once and try next verified free model
+          if (!refreshedAfter404) {
+            refreshedAfter404 = true;
+            catalog = await getVerifiedOpenRouterFreeCatalog({ forceRefresh: true });
+            candidates = buildOpenRouterCandidateQueue({
+              requestedModel: model,
+              verifiedIds: catalog.ids,
+              env
+            });
+          }
+        }
+
+        // Handle OpenRouter failure cleanly using the unified error mapper below
+        const latencyMs = Date.now() - startedAt;
+        const errDetail = extractUpstreamErrorDetail(lastData);
+        if (upstream?.status === 401 || upstream?.status === 403) {
+          return res.status(upstream.status).json({
+            ok: false,
+            quotaStatus: "UNAVAILABLE",
+            errorCategory: classifyAuthOrPermission("openrouter", upstream.status, errDetail),
+            latencyMs,
+            message: buildAuthFailureMessage("openrouter", errDetail)
+          });
+        }
+        if (upstream?.status === 429) {
+          return res.status(429).json({
+            ok: false,
+            quotaStatus: "LIMIT_REACHED",
+            latencyMs,
+            message: "openrouter โควตาฟรีเต็ม / Rate limit (HTTP 429)"
+          });
+        }
+        if (upstream?.status === 402) {
+          return res.status(402).json({
+            ok: false,
+            quotaStatus: "PAID_BLOCKED",
+            latencyMs,
+            message: "openrouter ต้องใช้เครดิต/ชำระเงิน (HTTP 402) — หยุดเรียกอัตโนมัติ"
+          });
+        }
+        if (!upstream || upstream.status === 404) {
+          return res.status(404).json({
+            ok: false,
+            quotaStatus: "UNAVAILABLE",
+            errorCategory: "MODEL",
+            latencyMs,
+            message: `openrouter ไม่พบโมเดลฟรีที่ใช้งานได้ (HTTP 404 — ลอง ${attemptedModels.size} โมเดลฟรีแล้ว)${errDetail ? `: ${errDetail}` : ""}`
+          });
+        }
+        return res.status(upstream.status).json({
+          ok: false,
+          quotaStatus: "UNAVAILABLE",
+          latencyMs,
+          message: `openrouter Error HTTP ${upstream.status}${errDetail ? `: ${errDetail}` : ""}`
         });
       } else if (provider === "gemini") {
         const key = normalizeSecret(env.GEMINI_API_KEY);

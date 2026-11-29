@@ -39,7 +39,8 @@
 
 | ชื่อตัวแปร (Key) | จำเป็นไหม? | ค่าที่ต้องใส่ (Value) | หมายเหตุ |
 | :--- | :---: | :--- | :--- |
-| `OPENROUTER_API_KEY` | **จำเป็น** | คีย์จากเว็บ [openrouter.ai/keys](https://openrouter.ai/keys) | เซิร์ฟเวอร์บังคับใช้เฉพาะโมเดล `:free` เท่านั้น |
+| `OPENROUTER_API_KEY` | **จำเป็น** | คีย์จากเว็บ [openrouter.ai/keys](https://openrouter.ai/keys) | เซิร์ฟเวอร์ตรวจสอบราคา `$0` จาก OpenRouter API จริงและบล็อกโมเดล Paid อัตโนมัติ |
+| `OPENROUTER_FREE_MODEL` | ไม่บังคับ | เช่น `openrouter/free` หรือชื่อรุ่น `:free` | ใช้เปลี่ยนโมเดลฟรีตัวหลักบน Render ได้ทันทีโดยไม่ต้องแก้โค้ด |
 | `PORT` | ไม่ต้องตั้งเอง | `8080` (ระบบ Cloud ตั้งให้เองอัตโนมัติ) | ปล่อยว่างได้บน Render / Cloud Run |
 | `GEMINI_API_KEY` | ไม่บังคับ | คีย์จาก Google AI Studio (Free Tier) | ถ้าไม่ใส่ แอปจะปิด Gemini ให้อัตโนมัติ |
 | `CLOUDFLARE_API_TOKEN` | ไม่บังคับ | Token จาก Cloudflare Workers AI | ต้องใส่คู่กับ `CLOUDFLARE_ACCOUNT_ID` |

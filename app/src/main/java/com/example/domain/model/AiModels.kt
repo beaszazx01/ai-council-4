@@ -63,10 +63,10 @@ object ProviderCatalog {
     val modelsByProvider: Map<AiProvider, List<ModelOption>> = mapOf(
         AiProvider.OPENROUTER to listOf(
             ModelOption(
-                id = "meta-llama/llama-3.3-70b-instruct:free",
-                label = "llama-3.3-70b-instruct:free",
+                id = "openrouter/free",
+                label = "openrouter/free (Auto Free $0)",
                 isVerifiedFree = true,
-                note = "Free endpoint (:free) ไม่หักเครดิต (แนะนำ)"
+                note = "Free Models Router ($0 เท่านั้น) — Backend ตรวจราคา $0 จริงและสลับรุ่นฟรีให้อัตโนมัติ"
             ),
             ModelOption(
                 id = "google/gemma-3-27b-it:free",
@@ -176,10 +176,18 @@ object ProviderCatalog {
     fun defaultModelFor(provider: AiProvider): ModelOption =
         modelsByProvider.getValue(provider).first()
 
+    fun isOpenRouterFreeSlug(modelId: String): Boolean {
+        val trimmed = modelId.trim()
+        if (trimmed.isEmpty() || trimmed.contains("..") || trimmed.any { it.isWhitespace() }) {
+            return false
+        }
+        return trimmed == "openrouter/free" || trimmed.endsWith(":free")
+    }
+
     fun isModelVerifiedFree(provider: AiProvider, modelId: String): Boolean {
         val trimmed = modelId.trim()
         if (trimmed.isEmpty()) return false
-        if (provider == AiProvider.OPENROUTER && !trimmed.endsWith(":free")) {
+        if (provider == AiProvider.OPENROUTER && !isOpenRouterFreeSlug(trimmed)) {
             return false
         }
         return modelsByProvider[provider]?.any { it.id == trimmed && it.isVerifiedFree } == true
@@ -191,9 +199,9 @@ object ProviderCatalog {
             ?: ModelOption(
                 id = trimmed,
                 label = trimmed,
-                isVerifiedFree = provider == AiProvider.OPENROUTER && trimmed.endsWith(":free"),
-                note = if (provider == AiProvider.OPENROUTER && trimmed.endsWith(":free")) {
-                    "โมเดลกำหนดเองแบบ :free endpoint"
+                isVerifiedFree = provider == AiProvider.OPENROUTER && isOpenRouterFreeSlug(trimmed),
+                note = if (provider == AiProvider.OPENROUTER && isOpenRouterFreeSlug(trimmed)) {
+                    "โมเดลกำหนดเองแบบ Free ($0) — ตรวจสอบจาก OpenRouter API ก่อนเรียกจริง"
                 } else {
                     "โมเดลกำหนดเอง — ยังไม่ยืนยันว่าฟรี (ปิดไว้เป็นค่าเริ่มต้น)"
                 }
@@ -240,7 +248,7 @@ data class ProviderUiConfig(
         get() = enabled &&
             keySource == KeySource.SERVER_SECRET &&
             quotaStatus == QuotaStatus.FREE &&
-            (provider != AiProvider.OPENROUTER || selectedModelId.trim().endsWith(":free")) &&
+            (provider != AiProvider.OPENROUTER || ProviderCatalog.isOpenRouterFreeSlug(selectedModelId)) &&
             (isModelVerifiedFree || customModelConfirmedFree)
 }
 

@@ -222,9 +222,9 @@ class AiApiClient(
 
         // Client-side defense-in-depth cost guardrail before calling backend
         val isVerifiedFree = ProviderCatalog.isModelVerifiedFree(provider, modelId)
-        if (provider == AiProvider.OPENROUTER && !modelId.trim().endsWith(":free")) {
+        if (provider == AiProvider.OPENROUTER && !ProviderCatalog.isOpenRouterFreeSlug(modelId)) {
             return@withContext AiCallResult.Failure(
-                reasonTh = "บล็อก OpenRouter: อนุญาตเฉพาะโมเดลที่ลงท้ายด้วย :free เท่านั้น",
+                reasonTh = "บล็อก OpenRouter: อนุญาตเฉพาะโมเดล openrouter/free หรือลงท้ายด้วย :free เท่านั้น",
                 newQuotaStatus = QuotaStatus.PAID_BLOCKED
             )
         }
@@ -269,7 +269,7 @@ class AiApiClient(
                     val mappedQuota = when {
                         response.code == 429 || statusStr == "LIMIT_REACHED" -> QuotaStatus.LIMIT_REACHED
                         response.code == 402 || response.code == 403 || statusStr == "PAID_BLOCKED" -> QuotaStatus.PAID_BLOCKED
-                        response.code == 503 || response.code == 401 || statusStr == "UNAVAILABLE" -> QuotaStatus.UNAVAILABLE
+                        response.code == 503 || response.code == 404 || response.code == 401 || statusStr == "UNAVAILABLE" -> QuotaStatus.UNAVAILABLE
                         else -> null
                     }
                     return@withContext AiCallResult.Failure(

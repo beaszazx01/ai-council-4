@@ -39,6 +39,18 @@ class CouncilBackendUnitTest {
         assertTrue(
             ProviderCatalog.isModelVerifiedFree(
                 AiProvider.OPENROUTER,
+                "openrouter/free"
+            )
+        )
+        assertTrue(
+            ProviderCatalog.isModelVerifiedFree(
+                AiProvider.OPENROUTER,
+                "google/gemma-3-27b-it:free"
+            )
+        )
+        assertFalse(
+            ProviderCatalog.isModelVerifiedFree(
+                AiProvider.OPENROUTER,
                 "meta-llama/llama-3.3-70b-instruct:free"
             )
         )
@@ -46,6 +58,12 @@ class CouncilBackendUnitTest {
             ProviderCatalog.isModelVerifiedFree(
                 AiProvider.OPENROUTER,
                 "openai/gpt-4o-mini"
+            )
+        )
+        assertFalse(
+            ProviderCatalog.isModelVerifiedFree(
+                AiProvider.OPENROUTER,
+                "openrouter/auto"
             )
         )
         assertFalse(
@@ -118,7 +136,7 @@ class CouncilBackendUnitTest {
 
         val result = client.generateCompletion(
             provider = AiProvider.OPENROUTER,
-            modelId = "meta-llama/llama-3.3-70b-instruct:free",
+            modelId = "openrouter/free",
             allowUnverifiedConfirmed = false,
             systemPrompt = "sys",
             userPrompt = "hello"
@@ -313,11 +331,11 @@ class CouncilBackendUnitTest {
         assertFalse(meeting.phase1Outputs.first().isError)
         assertNotNull(meeting.consensus)
         assertEquals(AiProvider.OPENROUTER, meeting.consensus?.chairProvider)
-        assertTrue(meeting.consensus?.chairModelId?.endsWith(":free") == true)
+        assertTrue(ProviderCatalog.isOpenRouterFreeSlug(meeting.consensus?.chairModelId.orEmpty()))
         assertTrue(generatePayloads.isNotEmpty())
         generatePayloads.forEach { payload ->
             assertEquals("openrouter", payload.getString("provider"))
-            assertTrue(payload.getString("model").endsWith(":free"))
+            assertTrue(ProviderCatalog.isOpenRouterFreeSlug(payload.getString("model")))
         }
 
         repo.clearAllSettingsAndBackend()
@@ -348,7 +366,7 @@ class CouncilBackendUnitTest {
         val client401 = AiApiClient(store, mockHttp401)
         val res401 = client401.generateCompletion(
             provider = AiProvider.OPENROUTER,
-            modelId = "meta-llama/llama-3.3-70b-instruct:free",
+            modelId = "openrouter/free",
             allowUnverifiedConfirmed = false,
             systemPrompt = "sys",
             userPrompt = "hello"
@@ -364,7 +382,7 @@ class CouncilBackendUnitTest {
                     .code(404)
                     .message("Not Found")
                     .body(
-                        """{"ok":false,"quotaStatus":"UNAVAILABLE","message":"gemini HTTP 404"}"""
+                        """{"ok":false,"quotaStatus":"UNAVAILABLE","message":"openrouter HTTP 404"}"""
                             .toResponseBody("application/json".toMediaType())
                     )
                     .build()
@@ -373,13 +391,65 @@ class CouncilBackendUnitTest {
 
         val client404 = AiApiClient(store, mockHttp404)
         val res404 = client404.generateCompletion(
-            provider = AiProvider.GEMINI,
-            modelId = "gemini-3.5-flash-lite",
+            provider = AiProvider.OPENROUTER,
+            modelId = "openrouter/free",
             allowUnverifiedConfirmed = false,
             systemPrompt = "sys",
             userPrompt = "hello"
         )
         assertTrue(res404 is AiCallResult.Failure)
         assertEquals(QuotaStatus.UNAVAILABLE, (res404 as AiCallResult.Failure).newQuotaStatus)
+
+        val mockHttp429 = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(429)
+                    .message("Too Many Requests")
+                    .body(
+                        """{"ok":false,"quotaStatus":"LIMIT_REACHED","message":"openrouter HTTP 429"}"""
+                            .toResponseBody("application/json".toMediaType())
+                    )
+                    .build()
+            }
+            .build()
+
+        val client429 = AiApiClient(store, mockHttp429)
+        val res429 = client429.generateCompletion(
+            provider = AiProvider.OPENROUTER,
+            modelId = "openrouter/free",
+            allowUnverifiedConfirmed = false,
+            systemPrompt = "sys",
+            userPrompt = "hello"
+        )
+        assertTrue(res429 is AiCallResult.Failure)
+        assertEquals(QuotaStatus.LIMIT_REACHED, (res429 as AiCallResult.Failure).newQuotaStatus)
+    }
+
+    @Test
+    fun settingsRepository_migratesDeprecatedOpenRouterModelToFreeRouter() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = BackendConfigStore(context)
+        val repo = SettingsRepository(context, store)
+        repo.clearAllSettingsAndBackend()
+        store.resetToDefaultBackendUrl()
+
+        repo.setSelectedModel(AiProvider.OPENROUTER, "meta-llama/llama-3.3-70b-instruct:free")
+        repo.applyServerAvailability(
+            mapOf(
+                AiProvider.OPENROUTER to true,
+                AiProvider.GEMINI to false,
+                AiProvider.CLOUDFLARE to false,
+                AiProvider.SAMBANOVA to false
+            )
+        )
+
+        val orConfig = repo.getProviderConfigsSnapshot().first { it.provider == AiProvider.OPENROUTER }
+        assertEquals("openrouter/free", orConfig.selectedModelId)
+        assertTrue(orConfig.isEligibleToRun)
+
+        repo.clearAllSettingsAndBackend()
+        store.resetToDefaultBackendUrl()
     }
 }
