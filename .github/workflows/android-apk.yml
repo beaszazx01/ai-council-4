@@ -49,6 +49,18 @@ jobs:
       - name: Run Unit Tests
         run: gradle --no-daemon testDebugUnitTest --stacktrace
 
+      - name: Generate Debug Keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
       - name: Build Debug APK
         run: gradle --no-daemon assembleDebug --stacktrace
 
