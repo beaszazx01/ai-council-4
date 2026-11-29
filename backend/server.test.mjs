@@ -124,8 +124,10 @@ test("isAllowedFreeModel strictly enforces Free Tier allowlists and blocks depre
   assert.equal(isAllowedFreeModel("gemini", "gemini-2.5-pro"), false);
   assert.equal(isAllowedFreeModel("gemini", "gemini-4-argon"), false);
 
-  // Cloudflare Workers AI
-  assert.equal(isAllowedFreeModel("cloudflare", "@cf/meta/llama-3.1-8b-instruct"), true);
+  // Cloudflare Workers AI (active Free Tier models only; deprecated models blocked)
+  assert.equal(isAllowedFreeModel("cloudflare", "@cf/meta/llama-3.1-8b-instruct-fast"), true);
+  assert.equal(isAllowedFreeModel("cloudflare", "@cf/google/gemma-4-26b-a4b-it"), true);
+  assert.equal(isAllowedFreeModel("cloudflare", "@cf/meta/llama-3.1-8b-instruct"), false);
   assert.equal(isAllowedFreeModel("cloudflare", "@cf/paid/unknown-model"), false);
 });
 
@@ -589,25 +591,30 @@ test("Gemini forwards verified Free Tier model (gemini-3.5-flash-lite) and handl
   });
 });
 
-test("Cloudflare Workers AI parses errors array on HTTP 401 and never returns Unknown upstream error or token", async () => {
-  const fakeCfToken = "cf_secret_token_xyz_123";
-  const fakeAccountId = "0123456789abcdef0123456789abcdef";
+test("Cloudflare Workers AI Success normalizes token/accountId and calls official endpoint", async () => {
+  const fakeCfToken = "cf_secret_token_valid_1234567890";
+  const fakeAccountId = "0123456789ABCDEF0123456789ABCDEF";
+  let capturedUrl = "";
+  let capturedAuth = "";
+  let capturedBody = null;
 
-  const mockFetch401 = async () =>
-    new Response(
+  const mockFetchSuccess = async (url, options = {}) => {
+    capturedUrl = url;
+    capturedAuth = options.headers?.Authorization || "";
+    capturedBody = JSON.parse(options.body);
+    return new Response(
       JSON.stringify({
-        success: false,
-        errors: [{ code: 10000, message: "Authentication error" }],
-        messages: []
+        choices: [{ message: { content: "คำตอบจาก Cloudflare Workers AI Free Tier" } }]
       }),
-      { status: 401, headers: { "Content-Type": "application/json" } }
+      { status: 200, headers: { "Content-Type": "application/json" } }
     );
+  };
 
   const app = createApp({
-    fetchImpl: mockFetch401,
+    fetchImpl: mockFetchSuccess,
     env: {
-      CLOUDFLARE_API_TOKEN: fakeCfToken,
-      CLOUDFLARE_ACCOUNT_ID: fakeAccountId
+      CLOUDFLARE_API_TOKEN: `  "Bearer ${fakeCfToken}" \n`,
+      CLOUDFLARE_ACCOUNT_ID: ` "${fakeAccountId}" `
     }
   });
 
@@ -617,29 +624,327 @@ test("Cloudflare Workers AI parses errors array on HTTP 401 and never returns Un
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         provider: "cloudflare",
-        model: "@cf/meta/llama-3.1-8b-instruct",
+        model: "@cf/meta/llama-3.1-8b-instruct-fast",
+        systemPrompt: "sys",
+        userPrompt: "hello cloudflare",
+        maxTokens: 400
+      })
+    });
+    assert.equal(res.status, 200);
+    const raw = await res.text();
+    assert.ok(!raw.includes(fakeCfToken));
+    const json = JSON.parse(raw);
+    assert.equal(json.ok, true);
+    assert.equal(json.text, "คำตอบจาก Cloudflare Workers AI Free Tier");
+    assert.equal(
+      capturedUrl,
+      `https://api.cloudflare.com/client/v4/accounts/${fakeAccountId.toLowerCase()}/ai/v1/chat/completions`
+    );
+    assert.equal(capturedAuth, `Bearer ${fakeCfToken}`);
+    assert.equal(capturedBody.model, "@cf/meta/llama-3.1-8b-instruct-fast");
+    assert.equal(capturedBody.max_tokens, 400);
+  });
+});
+
+test("Cloudflare Workers AI distinguishes HTTP 401 Authentication vs HTTP 403 Permission and /v1/ai/test missing Edit scope", async () => {
+  const fakeCfToken = "cf_secret_token_xyz_123456";
+  const fakeAccountId = "0123456789abcdef0123456789abcdef";
+
+  // 1. HTTP 401 (code 10000 Authentication error) -> AUTHENTICATION
+  const app401 = createApp({
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          success: false,
+          errors: [{ code: 10000, message: "Authentication error" }],
+          messages: []
+        }),
+        { status: 401, headers: { "Content-Type": "application/json" } }
+      ),
+    env: {
+      CLOUDFLARE_API_TOKEN: fakeCfToken,
+      CLOUDFLARE_ACCOUNT_ID: fakeAccountId
+    }
+  });
+
+  await withServer(app401, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/v1/ai/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: "cloudflare",
+        model: "@cf/meta/llama-3.1-8b-instruct-fast",
         userPrompt: "hello"
       })
     });
     assert.equal(res.status, 401);
     const raw = await res.text();
     assert.ok(!raw.includes(fakeCfToken));
-    assert.ok(!raw.includes("Unknown upstream error"));
     const json = JSON.parse(raw);
     assert.equal(json.ok, false);
     assert.equal(json.quotaStatus, "UNAVAILABLE");
-    assert.equal(json.errorCategory, "AUTHENTICATION_OR_PERMISSION");
+    assert.equal(json.errorCategory, "AUTHENTICATION");
     assert.ok(json.message.includes("Authentication error"));
-    assert.ok(json.message.includes("Workers AI"));
+  });
+
+  // 2. HTTP 403 -> PERMISSION (with Read+Edit guidance)
+  const app403 = createApp({
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          success: false,
+          errors: [{ code: 9109, message: "Unauthorized to access requested resource" }]
+        }),
+        { status: 403, headers: { "Content-Type": "application/json" } }
+      ),
+    env: {
+      CLOUDFLARE_API_TOKEN: fakeCfToken,
+      CLOUDFLARE_ACCOUNT_ID: fakeAccountId
+    }
+  });
+
+  await withServer(app403, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/v1/ai/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: "cloudflare",
+        model: "@cf/meta/llama-3.1-8b-instruct-fast",
+        userPrompt: "hello"
+      })
+    });
+    assert.equal(res.status, 403);
+    const raw = await res.text();
+    assert.ok(!raw.includes(fakeCfToken));
+    const json = JSON.parse(raw);
+    assert.equal(json.ok, false);
+    assert.equal(json.quotaStatus, "UNAVAILABLE");
+    assert.equal(json.errorCategory, "PERMISSION");
+    assert.ok(json.message.includes("Read"));
+    assert.ok(json.message.includes("Edit"));
+  });
+
+  // 3. POST /v1/ai/test: Read succeeds (models/search 200) but Edit fails (403) -> PERMISSION
+  const appReadOnlyToken = createApp({
+    fetchImpl: async (url) => {
+      if (url.includes("/ai/models/search")) {
+        return new Response(JSON.stringify({ success: true, result: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return new Response(
+        JSON.stringify({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }),
+        { status: 403, headers: { "Content-Type": "application/json" } }
+      );
+    },
+    env: {
+      CLOUDFLARE_API_TOKEN: fakeCfToken,
+      CLOUDFLARE_ACCOUNT_ID: fakeAccountId
+    }
+  });
+
+  await withServer(appReadOnlyToken, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/v1/ai/test`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: "cloudflare" })
+    });
+    assert.equal(res.status, 403);
+    const json = await res.json();
+    assert.equal(json.ok, false);
+    assert.equal(json.errorCategory, "PERMISSION");
+    assert.ok(json.message.includes("Workers AI:Edit"));
   });
 });
 
-test("extractUpstreamErrorDetail and sanitizeErrorMessage strip API keys and Bearer tokens", () => {
+test("Cloudflare Workers AI catches Invalid Account ID, Model Not Found, Invalid Request, and Quota 429 cleanly", async () => {
+  const fakeCfToken = "cf_secret_token_diag_987654";
+  const fakeAccountId = "0123456789abcdef0123456789abcdef";
+
+  // 1. Invalid Account ID (not 32-hex) rejected before upstream call
+  let upstreamCalled = false;
+  const appInvalidAccountId = createApp({
+    fetchImpl: async () => {
+      upstreamCalled = true;
+      return new Response("{}", { status: 200 });
+    },
+    env: {
+      CLOUDFLARE_API_TOKEN: fakeCfToken,
+      CLOUDFLARE_ACCOUNT_ID: "not-a-valid-32-hex-account-id"
+    }
+  });
+
+  await withServer(appInvalidAccountId, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/v1/ai/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: "cloudflare",
+        model: "@cf/meta/llama-3.1-8b-instruct-fast",
+        userPrompt: "hello"
+      })
+    });
+    assert.equal(res.status, 400);
+    const raw = await res.text();
+    assert.ok(!raw.includes(fakeCfToken));
+    const json = JSON.parse(raw);
+    assert.equal(json.ok, false);
+    assert.equal(json.quotaStatus, "UNAVAILABLE");
+    assert.equal(json.errorCategory, "ACCOUNT_ID");
+    assert.equal(upstreamCalled, false);
+  });
+
+  // 2. Upstream Account routing error (code 7003) -> ACCOUNT_ID
+  const appUpstream7003 = createApp({
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          success: false,
+          errors: [{ code: 7003, message: "Could not route to /accounts/bad/ai/v1/chat/completions" }]
+        }),
+        { status: 400, headers: { "Content-Type": "application/json" } }
+      ),
+    env: {
+      CLOUDFLARE_API_TOKEN: fakeCfToken,
+      CLOUDFLARE_ACCOUNT_ID: fakeAccountId
+    }
+  });
+
+  await withServer(appUpstream7003, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/v1/ai/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: "cloudflare",
+        model: "@cf/meta/llama-3.1-8b-instruct-fast",
+        userPrompt: "hello"
+      })
+    });
+    assert.equal(res.status, 400);
+    const json = await res.json();
+    assert.equal(json.errorCategory, "ACCOUNT_ID");
+  });
+
+  // 3. Model Not Found (HTTP 404 / 410) -> MODEL
+  const appModelNotFound = createApp({
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          success: false,
+          errors: [{ code: 5007, message: "No such model" }]
+        }),
+        { status: 404, headers: { "Content-Type": "application/json" } }
+      ),
+    env: {
+      CLOUDFLARE_API_TOKEN: fakeCfToken,
+      CLOUDFLARE_ACCOUNT_ID: fakeAccountId
+    }
+  });
+
+  await withServer(appModelNotFound, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/v1/ai/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: "cloudflare",
+        model: "@cf/meta/llama-3.1-8b-instruct-fast",
+        userPrompt: "hello"
+      })
+    });
+    assert.equal(res.status, 404);
+    const json = await res.json();
+    assert.equal(json.ok, false);
+    assert.equal(json.quotaStatus, "UNAVAILABLE");
+    assert.equal(json.errorCategory, "MODEL");
+  });
+
+  // 4. Invalid Request (empty prompt locally OR HTTP 400 invalid parameter upstream) -> REQUEST_FORMAT
+  const appInvalidRequest = createApp({
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          success: false,
+          errors: [{ code: 3001, message: "Invalid input schema: max_tokens" }]
+        }),
+        { status: 400, headers: { "Content-Type": "application/json" } }
+      ),
+    env: {
+      CLOUDFLARE_API_TOKEN: fakeCfToken,
+      CLOUDFLARE_ACCOUNT_ID: fakeAccountId
+    }
+  });
+
+  await withServer(appInvalidRequest, async (baseUrl) => {
+    const emptyRes = await fetch(`${baseUrl}/v1/ai/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: "cloudflare",
+        model: "@cf/meta/llama-3.1-8b-instruct-fast",
+        userPrompt: "   "
+      })
+    });
+    assert.equal(emptyRes.status, 400);
+    const emptyJson = await emptyRes.json();
+    assert.equal(emptyJson.errorCategory, "REQUEST_FORMAT");
+
+    const badParamRes = await fetch(`${baseUrl}/v1/ai/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: "cloudflare",
+        model: "@cf/meta/llama-3.1-8b-instruct-fast",
+        userPrompt: "hello"
+      })
+    });
+    assert.equal(badParamRes.status, 400);
+    const badParamJson = await badParamRes.json();
+    assert.equal(badParamJson.errorCategory, "REQUEST_FORMAT");
+  });
+
+  // 5. Daily Free Quota Exhausted (HTTP 429 / code 3036) -> LIMIT_REACHED / QUOTA
+  const appQuota429 = createApp({
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          success: false,
+          errors: [{ code: 3036, message: "You have used up your daily free allocation of 10,000 neurons" }]
+        }),
+        { status: 429, headers: { "Content-Type": "application/json" } }
+      ),
+    env: {
+      CLOUDFLARE_API_TOKEN: fakeCfToken,
+      CLOUDFLARE_ACCOUNT_ID: fakeAccountId
+    }
+  });
+
+  await withServer(appQuota429, async (baseUrl) => {
+    const res429 = await fetch(`${baseUrl}/v1/ai/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: "cloudflare",
+        model: "@cf/meta/llama-3.1-8b-instruct-fast",
+        userPrompt: "hello"
+      })
+    });
+    assert.equal(res429.status, 429);
+    const json429 = await res429.json();
+    assert.equal(json429.ok, false);
+    assert.equal(json429.quotaStatus, "LIMIT_REACHED");
+    assert.equal(json429.errorCategory, "QUOTA");
+  });
+});
+
+test("extractUpstreamErrorDetail and sanitizeErrorMessage strip API keys, Bearer tokens, and raw secret strings", () => {
   const sanitized = sanitizeErrorMessage(
-    "Upstream rejected Bearer sk-or-v1-abc123XYZ and AIzaSyDummyKey999"
+    "Upstream rejected Bearer sk-or-v1-abc123XYZ, AIzaSyDummyKey999, and cf_secret_raw_token_001",
+    ["cf_secret_raw_token_001"]
   );
   assert.ok(!sanitized.includes("sk-or-v1-abc123XYZ"));
   assert.ok(!sanitized.includes("AIzaSyDummyKey999"));
+  assert.ok(!sanitized.includes("cf_secret_raw_token_001"));
   assert.ok(sanitized.includes("[REDACTED]"));
 
   assert.equal(

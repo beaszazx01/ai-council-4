@@ -22,9 +22,10 @@ const ALLOWED_MODELS = {
     "gemini-3-flash-preview",
     "gemini-2.5-flash-lite"
   ]),
+  // Verified active Cloudflare Workers AI Free Tier models (10,000 Neurons/day, non-deprecated)
   cloudflare: new Set([
-    "@cf/meta/llama-3.1-8b-instruct",
-    "@cf/google/gemma-3-12b-it",
+    "@cf/meta/llama-3.1-8b-instruct-fast",
+    "@cf/google/gemma-4-26b-a4b-it",
     "@cf/mistralai/mistral-small-3.1-24b-instruct",
     "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
   ]),
@@ -36,9 +37,10 @@ const ALLOWED_MODELS = {
 };
 
 const DEFAULT_GEMINI_TEST_MODEL = "gemini-3.5-flash-lite";
+const DEFAULT_CLOUDFLARE_TEST_MODEL = "@cf/meta/llama-3.1-8b-instruct-fast";
 const OPENROUTER_FREE_SLUG_REGEX = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+:free$/;
 const SAFE_MODEL_SLUG_REGEX = /^[a-zA-Z0-9._-]+$/;
-const SAFE_ACCOUNT_ID_REGEX = /^[a-zA-Z0-9_-]{8,64}$/;
+const CLOUDFLARE_ACCOUNT_ID_REGEX = /^[a-fA-F0-9]{32}$/;
 
 /**
  * Normalizes an environment secret without ever logging or returning it:
@@ -67,16 +69,62 @@ export function normalizeSecret(raw, { stripBearer = false } = {}) {
   return value;
 }
 
+export function validateCloudflareCredentials(env = process.env) {
+  const token = normalizeSecret(env.CLOUDFLARE_API_TOKEN, { stripBearer: true });
+  const accountId = normalizeSecret(env.CLOUDFLARE_ACCOUNT_ID).toLowerCase();
+
+  if (!token) {
+    return {
+      ok: false,
+      status: 400,
+      errorCategory: "AUTHENTICATION",
+      message: "ไม่พบ CLOUDFLARE_API_TOKEN บนเซิร์ฟเวอร์ (กรุณาตั้งค่าใน Environment Variables บน Render)"
+    };
+  }
+  if (token.startsWith("sk-") || token.startsWith("AIza")) {
+    return {
+      ok: false,
+      status: 401,
+      errorCategory: "AUTHENTICATION",
+      message: "CLOUDFLARE_API_TOKEN รูปแบบไม่ถูกต้อง (พบ Key ของผู้ให้บริการอื่น — ต้องใช้ Cloudflare API Token)"
+    };
+  }
+  if (!accountId) {
+    return {
+      ok: false,
+      status: 400,
+      errorCategory: "ACCOUNT_ID",
+      message: "ไม่พบ CLOUDFLARE_ACCOUNT_ID บนเซิร์ฟเวอร์ (กรุณาใส่ Account ID 32 ตัวอักษรจากหน้า Cloudflare)"
+    };
+  }
+  if (!CLOUDFLARE_ACCOUNT_ID_REGEX.test(accountId)) {
+    return {
+      ok: false,
+      status: 400,
+      errorCategory: "ACCOUNT_ID",
+      message: "CLOUDFLARE_ACCOUNT_ID รูปแบบไม่ถูกต้อง (ต้องเป็นเลขฐานสิบหก a-f, 0-9 ความยาว 32 ตัวอักษร เช่น 0123abcd...)"
+    };
+  }
+  if (token.toLowerCase() === accountId) {
+    return {
+      ok: false,
+      status: 401,
+      errorCategory: "AUTHENTICATION",
+      message: "CLOUDFLARE_API_TOKEN และ CLOUDFLARE_ACCOUNT_ID มีค่าเดียวกัน — กรุณาใส่ API Token ในช่อง CLOUDFLARE_API_TOKEN"
+    };
+  }
+  return { ok: true, token, accountId };
+}
+
 export function getServerProviderAvailability(env = process.env) {
   const openrouterKey = normalizeSecret(env.OPENROUTER_API_KEY, { stripBearer: true });
   const geminiKey = normalizeSecret(env.GEMINI_API_KEY);
-  const cfToken = normalizeSecret(env.CLOUDFLARE_API_TOKEN, { stripBearer: true });
-  const cfAccountId = normalizeSecret(env.CLOUDFLARE_ACCOUNT_ID);
+  const cfValidation = validateCloudflareCredentials(env);
   const sambanovaKey = normalizeSecret(env.SAMBANOVA_API_KEY, { stripBearer: true });
 
   const openrouter = Boolean(openrouterKey);
   const gemini = Boolean(geminiKey);
-  const cloudflare = Boolean(cfToken && SAFE_ACCOUNT_ID_REGEX.test(cfAccountId));
+  const cloudflare = cfValidation.ok;
   const sambanova = Boolean(sambanovaKey);
 
   // Never return keys—only boolean readiness flags
@@ -212,9 +260,15 @@ export function isAllowedFreeModel(provider, modelId) {
   return ALLOWED_MODELS[provider]?.has(model) === true;
 }
 
-export function sanitizeErrorMessage(raw) {
-  const text = String(raw || "").trim();
+export function sanitizeErrorMessage(raw, secretsToRedact = []) {
+  let text = String(raw || "").trim();
   if (!text) return "";
+  for (const secret of secretsToRedact) {
+    const clean = String(secret || "").trim();
+    if (clean.length >= 8 && text.includes(clean)) {
+      text = text.split(clean).join("[REDACTED]");
+    }
+  }
   return text
     .replace(/sk-or-v1-[a-zA-Z0-9_-]+/gi, "[REDACTED]")
     .replace(/sk-[a-zA-Z0-9_-]+/gi, "[REDACTED]")
@@ -224,7 +278,7 @@ export function sanitizeErrorMessage(raw) {
     .slice(0, 220);
 }
 
-export function extractUpstreamErrorDetail(data) {
+export function extractUpstreamErrorDetail(data, secretsToRedact = []) {
   const cfError = Array.isArray(data?.errors) ? data.errors[0] : null;
   const cfDetail = cfError
     ? [cfError.message, cfError.code ? `(code ${cfError.code})` : ""].filter(Boolean).join(" ")
@@ -235,14 +289,17 @@ export function extractUpstreamErrorDetail(data) {
     data?.message ||
     data?.detail ||
     "";
-  return sanitizeErrorMessage(raw);
+  return sanitizeErrorMessage(raw, secretsToRedact);
 }
 
 function classifyAuthOrPermission(provider, status, errDetail) {
   const lower = String(errDetail || "").toLowerCase();
   if (provider === "cloudflare") {
-    if (status === 403 || lower.includes("permission") || lower.includes("9109")) {
+    if (status === 403 || lower.includes("permission") || lower.includes("9109") || lower.includes("not authorized")) {
       return "PERMISSION";
+    }
+    if (status === 401 || lower.includes("10000") || lower.includes("authentication")) {
+      return "AUTHENTICATION";
     }
     return "AUTHENTICATION_OR_PERMISSION";
   }
@@ -255,12 +312,121 @@ function buildAuthFailureMessage(provider, errDetail) {
     return `OpenRouter ปฏิเสธสิทธิ์ (HTTP 401)${detailSuffix}: OPENROUTER_API_KEY บน Render อาจหมดอายุ ถูกลบ ใช้ Key ผิดประเภท หรือมีช่องว่าง/คำว่า Bearer ปนอยู่`;
   }
   if (provider === "cloudflare") {
-    return `Cloudflare ปฏิเสธสิทธิ์ (HTTP 401/403)${detailSuffix}: ตรวจสอบ CLOUDFLARE_API_TOKEN (ต้องมีสิทธิ์ Account > Workers AI > Read) และ CLOUDFLARE_ACCOUNT_ID บน Render`;
+    return `Cloudflare ปฏิเสธสิทธิ์ (HTTP 401/403)${detailSuffix}: ตรวจสอบ CLOUDFLARE_API_TOKEN (ต้องมีสิทธิ์ทั้ง Account > Workers AI > Read และ Edit) และ CLOUDFLARE_ACCOUNT_ID บน Render`;
   }
   if (provider === "gemini") {
     return `Gemini ปฏิเสธสิทธิ์ (HTTP 401/403)${detailSuffix}: ตรวจสอบ GEMINI_API_KEY และสิทธิ์ Generative Language API บน Google AI Studio`;
   }
   return `${provider} ปฏิเสธสิทธิ์ (HTTP 401)${detailSuffix}`;
+}
+
+export function classifyCloudflareUpstreamFailure(status, data, modelId = "", secretsToRedact = []) {
+  const cfCode = Number(data?.errors?.[0]?.code || 0);
+  const errDetail = extractUpstreamErrorDetail(data, secretsToRedact);
+  const lower = errDetail.toLowerCase();
+  const detailSuffix = errDetail ? `: ${errDetail}` : "";
+
+  if (
+    status === 429 ||
+    cfCode === 3036 ||
+    lower.includes("daily free allocation") ||
+    (lower.includes("neurons") && lower.includes("limit"))
+  ) {
+    return {
+      httpStatus: 429,
+      quotaStatus: "LIMIT_REACHED",
+      errorCategory: "QUOTA",
+      message: `cloudflare โควตาฟรี 10,000 Neurons/วัน เต็มแล้ว (HTTP 429)${detailSuffix} — หยุดเรียกอัตโนมัติ (ไม่เปิด Billing)`
+    };
+  }
+
+  if (status === 402) {
+    return {
+      httpStatus: 402,
+      quotaStatus: "PAID_BLOCKED",
+      errorCategory: "BILLING",
+      message: `cloudflare ต้องใช้แผนชำระเงิน (HTTP 402)${detailSuffix} — บล็อกอัตโนมัติ`
+    };
+  }
+
+  if (
+    cfCode === 7003 ||
+    cfCode === 1001 ||
+    lower.includes("could not route to") ||
+    lower.includes("invalid account") ||
+    lower.includes("account not found") ||
+    lower.includes("unknown account")
+  ) {
+    return {
+      httpStatus: status === 404 ? 404 : 400,
+      quotaStatus: "UNAVAILABLE",
+      errorCategory: "ACCOUNT_ID",
+      message: `cloudflare Account ID ไม่ถูกต้องหรือไม่ตรงกับสิทธิ์ของ Token (HTTP ${status})${detailSuffix}`
+    };
+  }
+
+  if (
+    status === 403 ||
+    cfCode === 9109 ||
+    lower.includes("permission") ||
+    lower.includes("not authorized") ||
+    lower.includes("unauthorized to access")
+  ) {
+    return {
+      httpStatus: status === 403 ? 403 : 401,
+      quotaStatus: "UNAVAILABLE",
+      errorCategory: "PERMISSION",
+      message: `cloudflare Token ขาดสิทธิ์ใช้งาน Workers AI (Permission Error HTTP ${status})${detailSuffix} — ต้องเปิดสิทธิ์ Account > Workers AI > Read และ Edit`
+    };
+  }
+
+  if (
+    status === 401 ||
+    cfCode === 10000 ||
+    lower.includes("authentication error") ||
+    lower.includes("invalid access token") ||
+    lower.includes("unable to authenticate")
+  ) {
+    return {
+      httpStatus: 401,
+      quotaStatus: "UNAVAILABLE",
+      errorCategory: "AUTHENTICATION",
+      message: `cloudflare ยืนยันตัวตนไม่สำเร็จ (Authentication Error HTTP ${status})${detailSuffix} — ตรวจสอบ CLOUDFLARE_API_TOKEN (ห้ามใช้ Global API Key และต้องไม่หมดอายุ)`
+    };
+  }
+
+  if (
+    status === 404 ||
+    status === 410 ||
+    cfCode === 5007 ||
+    cfCode === 3040 ||
+    lower.includes("no such model") ||
+    lower.includes("model not found") ||
+    lower.includes("deprecated")
+  ) {
+    return {
+      httpStatus: status === 410 ? 410 : 404,
+      quotaStatus: "UNAVAILABLE",
+      errorCategory: "MODEL",
+      message: `cloudflare ไม่พบโมเดลฟรี "${modelId}" หรือโมเดลถูกปลดระวางแล้ว (HTTP ${status})${detailSuffix}`
+    };
+  }
+
+  if (status === 400 || status === 422) {
+    return {
+      httpStatus: status,
+      quotaStatus: "UNAVAILABLE",
+      errorCategory: "REQUEST_FORMAT",
+      message: `cloudflare รูปแบบคำขอหรือพารามิเตอร์ไม่ถูกต้อง (HTTP ${status})${detailSuffix}`
+    };
+  }
+
+  return {
+    httpStatus: status || 502,
+    quotaStatus: "UNAVAILABLE",
+    errorCategory: "UPSTREAM",
+    message: `cloudflare Error HTTP ${status}${detailSuffix}`
+  };
 }
 
 export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = {}) {
@@ -410,6 +576,109 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
   app.post("/v1/ai/test", rateLimitMiddleware, async (req, res) => {
     const provider = String(req.body?.provider || "").toLowerCase();
     const requestedModel = String(req.body?.model || "").trim();
+
+    if (provider === "cloudflare") {
+      const cfCreds = validateCloudflareCredentials(env);
+      if (!cfCreds.ok) {
+        return res.status(cfCreds.status).json({
+          ok: false,
+          quotaStatus: "UNAVAILABLE",
+          errorCategory: cfCreds.errorCategory,
+          message: cfCreds.message
+        });
+      }
+
+      try {
+        // Step 1: Verify Workers AI:Read + Account ID via models/search
+        const searchRes = await fetchImpl(
+          `https://api.cloudflare.com/client/v4/accounts/${cfCreds.accountId}/ai/models/search?per_page=1`,
+          {
+            headers: { Authorization: `Bearer ${cfCreds.token}` },
+            signal: AbortSignal.timeout(15_000)
+          }
+        );
+
+        if (!searchRes.ok) {
+          const searchData = await searchRes.json().catch(() => ({}));
+          const classified = classifyCloudflareUpstreamFailure(
+            searchRes.status,
+            searchData,
+            requestedModel,
+            [cfCreds.token]
+          );
+          return res.status(classified.httpStatus).json({
+            ok: false,
+            quotaStatus: classified.quotaStatus,
+            errorCategory: classified.errorCategory,
+            message: classified.message
+          });
+        }
+
+        // Step 2: Verify Workers AI:Edit inference permission with minimal 4-token Free Tier check
+        const testModel = isAllowedFreeModel("cloudflare", requestedModel)
+          ? requestedModel
+          : DEFAULT_CLOUDFLARE_TEST_MODEL;
+
+        const runRes = await fetchImpl(
+          `https://api.cloudflare.com/client/v4/accounts/${cfCreds.accountId}/ai/v1/chat/completions`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${cfCreds.token}`,
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+              model: testModel,
+              messages: [{ role: "user", content: "OK" }],
+              max_tokens: 4,
+              temperature: 0
+            }),
+            signal: AbortSignal.timeout(20_000)
+          }
+        );
+
+        if (runRes.ok) {
+          return res.json({
+            ok: true,
+            quotaStatus: "FREE",
+            testedModel: testModel,
+            message: `เชื่อมต่อ cloudflare สำเร็จ (Free Tier • สิทธิ์ Read/Edit ครบ • โมเดล ${testModel})`
+          });
+        }
+
+        const runData = await runRes.json().catch(() => ({}));
+        if (runRes.status === 401 || runRes.status === 403) {
+          const detail = extractUpstreamErrorDetail(runData, [cfCreds.token]);
+          return res.status(runRes.status).json({
+            ok: false,
+            quotaStatus: "UNAVAILABLE",
+            errorCategory: "PERMISSION",
+            message: `cloudflare Token อ่านรายการโมเดลได้ แต่ไม่มีสิทธิ์รัน AI (Workers AI:Edit — HTTP ${runRes.status})${detail ? `: ${detail}` : ""} — กรุณาเพิ่มสิทธิ์ Account > Workers AI > Edit`
+          });
+        }
+
+        const classified = classifyCloudflareUpstreamFailure(
+          runRes.status,
+          runData,
+          testModel,
+          [cfCreds.token]
+        );
+        return res.status(classified.httpStatus).json({
+          ok: false,
+          quotaStatus: classified.quotaStatus,
+          errorCategory: classified.errorCategory,
+          message: classified.message
+        });
+      } catch (err) {
+        const errMsg = sanitizeErrorMessage(err?.message, [cfCreds.token]) || "Network timeout";
+        return res.status(504).json({
+          ok: false,
+          quotaStatus: "UNAVAILABLE",
+          message: `Backend เชื่อมต่อ cloudflare ล้มเหลว: ${errMsg}`
+        });
+      }
+    }
+
     const availability = getServerProviderAvailability(env);
     if (!availability[provider]) {
       return res.status(400).json({
@@ -465,13 +734,6 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
         const safeModel = SAFE_MODEL_SLUG_REGEX.test(testModel) ? testModel : DEFAULT_GEMINI_TEST_MODEL;
         upstream = await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${safeModel}`, {
           headers: { "x-goog-api-key": key },
-          signal: AbortSignal.timeout(15_000)
-        });
-      } else if (provider === "cloudflare") {
-        const accountId = normalizeSecret(env.CLOUDFLARE_ACCOUNT_ID);
-        const cfToken = normalizeSecret(env.CLOUDFLARE_API_TOKEN, { stripBearer: true });
-        upstream = await fetchImpl(`https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/models/search?per_page=1`, {
-          headers: { Authorization: `Bearer ${cfToken}` },
           signal: AbortSignal.timeout(15_000)
         });
       } else if (provider === "sambanova") {
@@ -552,16 +814,33 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
       : 850;
 
     if (!userPrompt.trim()) {
-      return res.status(400).json({ ok: false, message: "userPrompt is required" });
+      return res.status(400).json({
+        ok: false,
+        errorCategory: "REQUEST_FORMAT",
+        message: "userPrompt is required"
+      });
     }
 
-    const availability = getServerProviderAvailability(env);
-    if (!availability[provider]) {
-      return res.status(503).json({
-        ok: false,
-        quotaStatus: "UNAVAILABLE",
-        message: `Provider ${provider} ไม่ได้ตั้งค่า Secret บนเซิร์ฟเวอร์`
-      });
+    if (provider === "cloudflare") {
+      const cfCreds = validateCloudflareCredentials(env);
+      if (!cfCreds.ok) {
+        return res.status(cfCreds.status).json({
+          ok: false,
+          quotaStatus: "UNAVAILABLE",
+          errorCategory: cfCreds.errorCategory,
+          latencyMs: Date.now() - startedAt,
+          message: cfCreds.message
+        });
+      }
+    } else {
+      const availability = getServerProviderAvailability(env);
+      if (!availability[provider]) {
+        return res.status(503).json({
+          ok: false,
+          quotaStatus: "UNAVAILABLE",
+          message: `Provider ${provider} ไม่ได้ตั้งค่า Secret บนเซิร์ฟเวอร์`
+        });
+      }
     }
 
     // Strict Free-Tier enforcement on server (never falls back to paid models)
@@ -569,7 +848,8 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
       return res.status(403).json({
         ok: false,
         quotaStatus: "PAID_BLOCKED",
-        message: `บล็อกโดย Server: โมเดล ${model} ไม่อยู่ในรายการ Free Tier (:free) ที่อนุญาต`
+        errorCategory: "MODEL",
+        message: `บล็อกโดย Server: โมเดล ${model} ไม่อยู่ในรายการ Free Tier ที่อนุญาต`
       });
     }
 
@@ -754,21 +1034,78 @@ export function createApp({ fetchImpl = globalThis.fetch, env = process.env } = 
           signal: AbortSignal.timeout(45_000)
         });
       } else if (provider === "cloudflare") {
-        const accountId = normalizeSecret(env.CLOUDFLARE_ACCOUNT_ID);
-        const cfToken = normalizeSecret(env.CLOUDFLARE_API_TOKEN, { stripBearer: true });
-        upstream = await fetchImpl(`https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${cfToken}`,
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
+        const cfCreds = validateCloudflareCredentials(env);
+        if (!cfCreds.ok) {
+          return res.status(cfCreds.status).json({
+            ok: false,
+            quotaStatus: "UNAVAILABLE",
+            errorCategory: cfCreds.errorCategory,
+            latencyMs: Date.now() - startedAt,
+            message: cfCreds.message
+          });
+        }
+        try {
+          upstream = await fetchImpl(
+            `https://api.cloudflare.com/client/v4/accounts/${cfCreds.accountId}/ai/v1/chat/completions`,
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${cfCreds.token}`,
+                "Content-Type": "application/json"
+              },
+              body: JSON.stringify({
+                model,
+                messages: chatMessages,
+                temperature: 0.6,
+                max_tokens: maxTokens
+              }),
+              signal: AbortSignal.timeout(45_000)
+            }
+          );
+        } catch (cfErr) {
+          const safeMsg = sanitizeErrorMessage(cfErr?.message, [cfCreds.token]) || "Network timeout";
+          return res.status(504).json({
+            ok: false,
+            quotaStatus: "UNAVAILABLE",
+            latencyMs: Date.now() - startedAt,
+            message: `Backend Timeout/Error (cloudflare): ${safeMsg}`
+          });
+        }
+
+        const cfData = await upstream.json().catch(() => ({}));
+        const cfLatencyMs = Date.now() - startedAt;
+        if (!upstream.ok) {
+          const classified = classifyCloudflareUpstreamFailure(
+            upstream.status,
+            cfData,
             model,
-            messages: chatMessages,
-            temperature: 0.6,
-            max_tokens: maxTokens
-          }),
-          signal: AbortSignal.timeout(45_000)
+            [cfCreds.token]
+          );
+          return res.status(classified.httpStatus).json({
+            ok: false,
+            quotaStatus: classified.quotaStatus,
+            errorCategory: classified.errorCategory,
+            latencyMs: cfLatencyMs,
+            message: classified.message
+          });
+        }
+
+        const cfText = String(
+          cfData?.choices?.[0]?.message?.content || cfData?.result?.response || ""
+        ).trim();
+        if (!cfText) {
+          return res.status(502).json({
+            ok: false,
+            quotaStatus: "UNAVAILABLE",
+            latencyMs: cfLatencyMs,
+            message: "cloudflare ตอบกลับเป็นข้อความว่าง"
+          });
+        }
+        return res.json({
+          ok: true,
+          text: cfText,
+          model,
+          latencyMs: cfLatencyMs
         });
       } else {
         const key = normalizeSecret(env.SAMBANOVA_API_KEY, { stripBearer: true });

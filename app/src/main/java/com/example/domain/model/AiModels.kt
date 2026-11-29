@@ -127,16 +127,16 @@ object ProviderCatalog {
         ),
         AiProvider.CLOUDFLARE to listOf(
             ModelOption(
-                id = "@cf/meta/llama-3.1-8b-instruct",
-                label = "@cf/meta/llama-3.1-8b-instruct",
+                id = "@cf/meta/llama-3.1-8b-instruct-fast",
+                label = "@cf/meta/llama-3.1-8b-instruct-fast",
                 isVerifiedFree = true,
-                note = "ใช้ Neurons ต่ำสุดใน Workers AI Free Tier"
+                note = "ใช้ Neurons ต่ำสุดใน Workers AI Free Tier (แนะนำ — Active)"
             ),
             ModelOption(
-                id = "@cf/google/gemma-3-12b-it",
-                label = "@cf/google/gemma-3-12b-it",
+                id = "@cf/google/gemma-4-26b-a4b-it",
+                label = "@cf/google/gemma-4-26b-a4b-it",
                 isVerifiedFree = true,
-                note = "Workers AI Free Tier รองรับภาษาไทยได้ดี"
+                note = "Workers AI Free Tier (Gemma 4 MoE) รองรับภาษาไทยได้ดี"
             ),
             ModelOption(
                 id = "@cf/mistralai/mistral-small-3.1-24b-instruct",

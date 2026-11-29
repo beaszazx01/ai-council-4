@@ -81,6 +81,12 @@ class CouncilBackendUnitTest {
         assertTrue(
             ProviderCatalog.isModelVerifiedFree(
                 AiProvider.CLOUDFLARE,
+                "@cf/meta/llama-3.1-8b-instruct-fast"
+            )
+        )
+        assertFalse(
+            ProviderCatalog.isModelVerifiedFree(
+                AiProvider.CLOUDFLARE,
                 "@cf/meta/llama-3.1-8b-instruct"
             )
         )
@@ -448,6 +454,19 @@ class CouncilBackendUnitTest {
         val orConfig = repo.getProviderConfigsSnapshot().first { it.provider == AiProvider.OPENROUTER }
         assertEquals("openrouter/free", orConfig.selectedModelId)
         assertTrue(orConfig.isEligibleToRun)
+
+        repo.setSelectedModel(AiProvider.CLOUDFLARE, "@cf/meta/llama-3.1-8b-instruct")
+        repo.applyServerAvailability(
+            mapOf(
+                AiProvider.OPENROUTER to false,
+                AiProvider.GEMINI to false,
+                AiProvider.CLOUDFLARE to true,
+                AiProvider.SAMBANOVA to false
+            )
+        )
+        val cfConfig = repo.getProviderConfigsSnapshot().first { it.provider == AiProvider.CLOUDFLARE }
+        assertEquals("@cf/meta/llama-3.1-8b-instruct-fast", cfConfig.selectedModelId)
+        assertTrue(cfConfig.isEligibleToRun)
 
         repo.clearAllSettingsAndBackend()
         store.resetToDefaultBackendUrl()

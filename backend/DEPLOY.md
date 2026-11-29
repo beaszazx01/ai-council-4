@@ -43,8 +43,8 @@
 | `OPENROUTER_FREE_MODEL` | ไม่บังคับ | เช่น `openrouter/free` หรือชื่อรุ่น `:free` | ใช้เปลี่ยนโมเดลฟรีตัวหลักบน Render ได้ทันทีโดยไม่ต้องแก้โค้ด |
 | `PORT` | ไม่ต้องตั้งเอง | `8080` (ระบบ Cloud ตั้งให้เองอัตโนมัติ) | ปล่อยว่างได้บน Render / Cloud Run |
 | `GEMINI_API_KEY` | ไม่บังคับ | คีย์จาก Google AI Studio (Free Tier) | ถ้าไม่ใส่ แอปจะปิด Gemini ให้อัตโนมัติ |
-| `CLOUDFLARE_API_TOKEN` | ไม่บังคับ | Token จาก Cloudflare Workers AI | ต้องใส่คู่กับ `CLOUDFLARE_ACCOUNT_ID` |
-| `CLOUDFLARE_ACCOUNT_ID` | ไม่บังคับ | Account ID ของ Cloudflare | ใช้เฉพาะเมื่อเปิดใช้ Cloudflare |
+| `CLOUDFLARE_API_TOKEN` | ไม่บังคับ | API Token จาก Cloudflare (เทมเพลต Workers AI) | ต้องเปิดสิทธิ์ **Account > Workers AI > Read และ Edit** (ห้ามใช้ Global API Key) |
+| `CLOUDFLARE_ACCOUNT_ID` | ไม่บังคับ | Account ID 32 ตัวอักษร (a-f, 0-9) ของ Cloudflare | ใช้คู่กับ `CLOUDFLARE_API_TOKEN` |
 | `SAMBANOVA_API_KEY` | ไม่บังคับ | คีย์จาก SambaNova Cloud | ระบบเสริม (Optional) |
 
 ---

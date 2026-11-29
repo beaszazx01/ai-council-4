@@ -75,6 +75,11 @@ class SettingsRepository(
                 rawSavedModel == "meta-llama/llama-3.3-70b-instruct:free" -> {
                 defaultModel.id
             }
+            provider == AiProvider.CLOUDFLARE &&
+                (rawSavedModel == "@cf/meta/llama-3.1-8b-instruct" ||
+                    rawSavedModel == "@cf/google/gemma-3-12b-it") -> {
+                defaultModel.id
+            }
             else -> rawSavedModel ?: defaultModel.id
         }
         val isVerifiedFree = ProviderCatalog.isModelVerifiedFree(provider, selectedModel)
@@ -148,6 +153,13 @@ class SettingsRepository(
                     val modelId = when {
                         provider == AiProvider.OPENROUTER &&
                             savedModelId == "meta-llama/llama-3.3-70b-instruct:free" -> {
+                            val migrated = ProviderCatalog.defaultModelFor(provider).id
+                            prefs[keyModel(provider)] = migrated
+                            migrated
+                        }
+                        provider == AiProvider.CLOUDFLARE &&
+                            (savedModelId == "@cf/meta/llama-3.1-8b-instruct" ||
+                                savedModelId == "@cf/google/gemma-3-12b-it") -> {
                             val migrated = ProviderCatalog.defaultModelFor(provider).id
                             prefs[keyModel(provider)] = migrated
                             migrated
